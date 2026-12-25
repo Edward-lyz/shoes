@@ -46,7 +46,9 @@ async fn run_tcp_server(
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
 ) -> std::io::Result<()> {
-    let TcpConfig { no_delay } = tcp_config;
+    let TcpConfig { no_delay, downlink } = tcp_config;
+    #[cfg(target_os = "linux")]
+    let mut controller = downlink.map(super::downlink::Controller::new);
 
     let mut tasks = crate::listener_tasks::ListenerTasks::new();
 
@@ -54,6 +56,12 @@ async fn run_tcp_server(
         let accepted = tokio::select! {
             result = listener.accept() => result,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            _ = async {
+                #[cfg(target_os = "linux")]
+                if let Some(controller) = &mut controller {
+                    controller.sample().await;
+                }
+            }, if cfg!(target_os = "linux") && matches!(downlink, Some(crate::config::TcpDownlink::Adaptive { .. })) => continue,
         };
         let (stream, addr) = match accepted {
             Ok(v) => v,
@@ -81,8 +89,22 @@ async fn run_tcp_server(
 
         let cloned_resolver = resolver.clone();
         let cloned_handler = server_handler.clone();
+        #[cfg(target_os = "linux")]
+        let monitor = match controller.as_mut() {
+            Some(c) => match c.attach(&stream, addr.ip()) {
+                Ok(monitor) => monitor,
+                Err(error) => {
+                    error!("Cannot restore TCP congestion control, dropping connection: {error}");
+                    continue;
+                }
+            },
+            None => None,
+        };
         tasks.spawn(async move {
             let _permit = permit;
+            // The sampler only holds Weak references. Never keep a closed session alive.
+            #[cfg(target_os = "linux")]
+            let _monitor = monitor;
             if let Err(e) = process_stream(stream, cloned_handler, cloned_resolver).await {
                 error!("{}:{} finished with error: {:?}", addr.ip(), addr.port(), e);
             } else {

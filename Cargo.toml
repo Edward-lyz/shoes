@@ -219,6 +219,7 @@ gotatun = { version = "*", default-features = false, features = ["device", "aws-
 portable-atomic = { version = "1", features = ["fallback"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+linux-raw-sys = { version = "0.12", features = ["net"] }
 rtnetlink = "0.24"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

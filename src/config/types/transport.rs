@@ -58,11 +58,65 @@ impl Transport {
 pub struct TcpConfig {
     #[serde(default = "default_true")]
     pub no_delay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downlink: Option<TcpDownlink>,
 }
 
 impl Default for TcpConfig {
     fn default() -> Self {
-        TcpConfig { no_delay: true }
+        TcpConfig {
+            no_delay: true,
+            downlink: None,
+        }
+    }
+}
+
+/// Per-peer target for the accepted TCP sockets of one listener, in decimal kbit/s.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TcpDownlink {
+    Bbr,
+    Brutal {
+        kbps: u32,
+    },
+    Adaptive {
+        min_kbps: u32,
+        start_kbps: u32,
+        max_kbps: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rto_ms: Option<u32>,
+    },
+}
+
+impl TcpDownlink {
+    pub(crate) fn validate(self) -> std::io::Result<()> {
+        let (min, start, max) = match self {
+            Self::Bbr => return Ok(()),
+            Self::Brutal { kbps } => (kbps, kbps, kbps),
+            Self::Adaptive {
+                min_kbps,
+                start_kbps,
+                max_kbps,
+                max_rto_ms,
+            } => {
+                // Linux do_tcp_setsockopt accepts 1 second to TCP_RTO_MAX_SEC.
+                if max_rto_ms.is_some_and(|ms| !(1000..=120_000).contains(&ms)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "downlink max_rto_ms must be in 1000..=120000",
+                    ));
+                }
+                (min_kbps, start_kbps, max_kbps)
+            }
+        };
+        // tcp-brutal v2's MIN_PACING_RATE and MAX_PACING_RATE, in kbit/s.
+        if min < 500 || start < min || max < start || max > 1_000_000_000 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "downlink rates must be in 500..=1000000000 kbps, min <= start <= max",
+            ));
+        }
+        Ok(())
     }
 }
 

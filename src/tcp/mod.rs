@@ -1,5 +1,7 @@
 pub mod carrier_dialer;
 pub mod chain_builder;
+#[cfg(target_os = "linux")]
+mod downlink;
 pub(crate) mod ingress;
 pub mod proxy_connector;
 pub mod proxy_connector_impl;

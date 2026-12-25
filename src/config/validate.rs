@@ -1320,6 +1320,21 @@ fn resolve_server_config(
             quic_settings.certificate_binding.as_ref(),
         )?;
     }
+    if let Some(policy) = server_config
+        .tcp_settings
+        .as_ref()
+        .and_then(|tcp| tcp.downlink)
+    {
+        policy.validate()?;
+        if !cfg!(target_os = "linux")
+            || !matches!(server_config.bind_location, BindLocation::Address(_))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tcp_settings.downlink requires a Linux TCP listener with an IP address",
+            ));
+        }
+    }
     if server_config.transport != Transport::Tcp && server_config.tcp_settings.is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1679,6 +1694,16 @@ pub(super) fn resolve_client_config(
             }
             resolved_carrier = Some(chain);
         }
+    }
+    if client_config
+        .tcp_settings
+        .as_ref()
+        .is_some_and(|tcp| tcp.downlink.is_some())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tcp_settings.downlink is only supported on server listeners",
+        ));
     }
     if client_config.transport != Transport::Tcp && client_config.tcp_settings.is_some() {
         return Err(std::io::Error::new(
