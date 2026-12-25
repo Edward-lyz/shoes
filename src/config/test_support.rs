@@ -233,12 +233,14 @@ impl Inline for ResolvedServerProxyConfig {
             ServerProxyConfig::Anytls {
                 users,
                 close_on_fin,
+                tail_probe,
                 padding_scheme,
                 udp_enabled,
                 fallback,
             } => Self::Anytls {
                 users,
                 close_on_fin,
+                tail_probe,
                 padding_scheme,
                 udp_enabled,
                 fallback,

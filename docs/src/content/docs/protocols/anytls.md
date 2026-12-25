@@ -17,6 +17,7 @@ protocol:
       password: string         # User password
   udp_enabled: true            # Default: true (enables UDP over TCP)
   close_on_fin: true           # Optional, default false
+  tail_probe: false            # Optional, for lossy long-RTT TCP paths
   padding_scheme: [string]?    # Optional custom padding (e.g., ["stop=8", "0=30-30"])
   fallback: string?            # Optional fallback destination for failed auth
 ```
@@ -28,6 +29,13 @@ stream and immediately reuse the carrier. The server stops dialing or relaying
 that stream so its old download cannot keep filling the shared connection.
 An in-progress control frame can finish. Other streams remain open. Leave the
 option off for clients that half-close and still expect a response.
+
+With `tail_probe: true`, after a data batch of at most 8 KiB and 80 ms
+without more queued data, the server sends one empty AnyTLS padding frame
+if the stream is still open. The later TCP sequence number can help the
+receiver report a gap through SACK. The frame adds seven plaintext bytes
+plus transport overhead. It contains no application payload and does not
+repeat on an idle connection. This option defaults to false.
 
 
 ## Client

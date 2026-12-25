@@ -39,6 +39,12 @@ const WRITE_BATCH_BYTES: usize = 32 * 1024;
 // Yield the writer to control traffic even when all queued frames are tiny.
 const WRITE_BATCH_FRAMES: usize = 8;
 
+// Cover a small HTTPS response flight while leaving bulk transfer batches
+// alone. On the observed 165–245 ms route, 80 ms leaves more than a quarter
+// RTT for reordering while still preceding a typical retransmission timeout.
+const PROBE_MAX_BATCH: usize = 8 * 1024;
+const PROBE_DELAY: Duration = Duration::from_millis(80);
+
 async fn cancelled_fin(stream: &mut AnyTlsStream) {
     let _ = tokio::time::timeout(Duration::from_millis(250), stream.shutdown()).await;
 }
@@ -54,6 +60,33 @@ async fn setup_timeout<T>(
 struct SessionRunGuard<'a>(&'a AnyTlsSession);
 
 type StreamTask = (JoinHandle<()>, Option<Arc<CancellationToken>>);
+
+struct TailProbe {
+    deadline: tokio::time::Instant,
+    id: u32,
+    inbox: mpsc::WeakSender<Bytes>,
+    retired: Option<Arc<CancellationToken>>,
+}
+
+impl TailProbe {
+    fn is_live(&self, streams: &RwLock<HashMap<u32, mpsc::Sender<Bytes>>>) -> bool {
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return false;
+        }
+        // IDs may be reused. A weak handle identifies the original inbox
+        // without keeping a half-closed stream's sender alive.
+        self.inbox.upgrade().is_some_and(|original| {
+            streams
+                .read()
+                .get(&self.id)
+                .is_some_and(|current| current.same_channel(&original))
+        })
+    }
+}
 
 // Reserve only when a stream has actually exhausted its inbox. One reservation
 // per blocked stream preserves FIFO without spawning a task per frame.
@@ -89,6 +122,7 @@ pub struct AnyTlsSession {
     /// Active stream handler tasks (for cancellation on session close)
     stream_tasks: SyncMutex<HashMap<u32, StreamTask>>,
     pub(super) close_on_fin: bool,
+    pub(super) tail_probe: bool,
 
     /// Channel for receiving outgoing data from streams (bounded for backpressure)
     outgoing_rx: Mutex<mpsc::Receiver<ServerItem>>,
@@ -162,6 +196,7 @@ impl AnyTlsSession {
             streams: RwLock::new(HashMap::new()),
             stream_tasks: SyncMutex::new(HashMap::new()),
             close_on_fin: false,
+            tail_probe: false,
             outgoing_rx: Mutex::new(outgoing_rx),
             outgoing_tx,
             is_closed: Arc::new(AtomicBool::new(false)),
@@ -210,6 +245,7 @@ impl AnyTlsSession {
             streams: RwLock::new(HashMap::new()),
             stream_tasks: SyncMutex::new(HashMap::new()),
             close_on_fin: false,
+            tail_probe: false,
             outgoing_rx: Mutex::new(outgoing_rx),
             outgoing_tx,
             is_closed: Arc::new(AtomicBool::new(false)),
@@ -291,23 +327,49 @@ impl AnyTlsSession {
         // reuse the buffer without sharing a mutex with control frames.
         let mut wire = BytesMut::new();
         let mut deferred = None;
+        let mut probe_for: Option<TailProbe> = None;
         loop {
             let mut item = match deferred.take() {
                 Some(item) => item,
-                None => match rx.recv().await {
-                    Some(item) => item,
-                    None => break,
-                },
+                None => {
+                    // The deadline changes only on a real write. A retired
+                    // queue entry must not disarm or postpone a sibling's probe.
+                    if let Some(probe) = &probe_for {
+                        match tokio::time::timeout_at(probe.deadline, rx.recv()).await {
+                            Ok(Some(item)) => item,
+                            Ok(None) => break,
+                            Err(_) => {
+                                if !rx.is_empty() {
+                                    continue;
+                                }
+                                let live = !self.is_closed() && probe.is_live(&self.streams);
+                                probe_for = None;
+                                if live {
+                                    // Supply a later TCP sequence number for
+                                    // SACK feedback without repeating payload.
+                                    wire.clear();
+                                    Frame::control(Command::Waste, 0).encode_into(&mut wire)?;
+                                    self.write_frame(&mut wire).await?;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        let Some(item) = rx.recv().await else { break };
+                        item
+                    }
+                }
             };
             if self.is_closed() {
                 break;
             }
             wire.clear();
             let mut finished = None;
+            let mut last_data = None;
             let mut frames = 0;
             loop {
                 let (stream_id, data, retired) = item;
-                if retired.is_some_and(|token| token.is_cancelled()) {
+                if retired.as_ref().is_some_and(|token| token.is_cancelled()) {
                     // Bytes already handed to TLS must finish, but an abandoned
                     // response cannot get ahead of the next stream's reply.
                     break;
@@ -318,6 +380,7 @@ impl AnyTlsSession {
                     break;
                 }
                 Frame::data(stream_id, data).encode_into(&mut wire)?;
+                last_data = Some((stream_id, retired));
                 frames += 1;
                 if wire.len() + FRAME_HEADER_SIZE > WRITE_BATCH_BYTES
                     || frames == WRITE_BATCH_FRAMES
@@ -335,7 +398,24 @@ impl AnyTlsSession {
                 item = ready;
             }
             if !wire.is_empty() {
+                let candidate =
+                    if self.tail_probe && finished.is_none() && wire.len() <= PROBE_MAX_BATCH {
+                        last_data.and_then(|(id, retired)| {
+                            self.streams
+                                .read()
+                                .get(&id)
+                                .map(|tx| (id, tx.downgrade(), retired))
+                        })
+                    } else {
+                        None
+                    };
                 self.write_frame(&mut wire).await?;
+                probe_for = candidate.map(|(id, inbox, retired)| TailProbe {
+                    id,
+                    inbox,
+                    retired,
+                    deadline: tokio::time::Instant::now() + PROBE_DELAY,
+                });
             }
             if let Some(stream_id) = finished {
                 self.streams.write().remove(&stream_id);

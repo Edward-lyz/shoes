@@ -31,6 +31,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 #[derive(Debug)]
 pub struct AnyTlsServerHandler {
     pub(crate) close_on_fin: bool,
+    pub(crate) tail_probe: bool,
     /// Authenticated users (password_hash -> user name)
     users: HashMap<[u8; 32], String>,
     /// 8-byte prefixes of all user password hashes for quick fallback.
@@ -85,6 +86,7 @@ impl AnyTlsServerHandler {
 
         Self {
             close_on_fin: false,
+            tail_probe: false,
             users: user_map,
             hash_prefixes,
             padding,
@@ -171,7 +173,9 @@ impl TcpServerHandler for AnyTlsServerHandler {
             user_name,
             initial_data,
         );
-        Arc::get_mut(&mut session).unwrap().close_on_fin = self.close_on_fin;
+        let options = Arc::get_mut(&mut session).unwrap();
+        options.close_on_fin = self.close_on_fin;
+        options.tail_probe = self.tail_probe;
 
         // Keep the session outside the handshake timeout, but owned by the caller.
         Ok(TcpServerSetupResult::Session(Box::pin(async move {

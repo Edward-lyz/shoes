@@ -875,6 +875,9 @@ pub enum ServerProxyConfig {
         /// Stop TCP forwarding when a peer retires the logical stream.
         #[serde(default, skip_serializing_if = "is_false")]
         close_on_fin: bool,
+        /// Follow an idle short reply with one standard AnyTLS padding frame.
+        #[serde(default, skip_serializing_if = "is_false")]
+        tail_probe: bool,
         #[serde(alias = "padding")]
         padding_scheme: Option<Vec<String>>,
         #[serde(default = "default_true")]
@@ -1061,6 +1064,8 @@ pub enum ResolvedServerProxyConfig {
         users: OneOrSome<AnyTlsUserConfig>,
         #[serde(skip_serializing_if = "is_false")]
         close_on_fin: bool,
+        #[serde(skip_serializing_if = "is_false")]
+        tail_probe: bool,
         padding_scheme: Option<Vec<String>>,
         udp_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]

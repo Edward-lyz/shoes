@@ -18,6 +18,7 @@ protocol:
       password: string         # User password
   udp_enabled: true            # Default: true (enables UDP over TCP)
   close_on_fin: true           # 可选，默认 false
+  tail_probe: false            # 可选，适用于高延迟、有丢包的 TCP 路径
   padding_scheme: [string]?    # Optional custom padding (e.g., ["stop=8", "0=30-30"])
   fallback: string?            # Optional fallback destination for failed auth
 ```
@@ -27,6 +28,11 @@ AnyTLS是一种基于TLS的具有流量混淆的复用代理协议。应在 TLS 
 若客户端用 AnyTLS FIN 取消 TCP 流后立刻复用底层连接，可设置 `close_on_fin: true`。
 服务端会停止该流的拨号或双向转发，防止旧下载继续占用共享连接。正在发送的控制帧
 可正常写完，其他逻辑流不受影响。依赖半关闭后继续接收应答的客户端应保留默认值。
+
+启用 `tail_probe` 后，服务端发送不超过 8 KiB 的数据批次，若随后 80 毫秒没有
+新数据排队且该流仍处于打开状态，会补发一个空的 AnyTLS 填充帧。后续 TCP 序号
+有助于接收端通过选择性确认反馈缺失的数据。每次额外发送 7 字节帧头及传输层开销，
+不重复发送应用内容，持续空闲时不再发送。默认关闭。
 
 
 <a id="client"></a>

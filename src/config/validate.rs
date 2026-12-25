@@ -2517,12 +2517,14 @@ fn resolve_server_proxy_config(
         ServerProxyConfig::Anytls {
             users,
             close_on_fin,
+            tail_probe,
             padding_scheme,
             udp_enabled,
             fallback,
         } => ResolvedServerProxyConfig::Anytls {
             users,
             close_on_fin,
+            tail_probe,
             padding_scheme,
             udp_enabled,
             fallback,

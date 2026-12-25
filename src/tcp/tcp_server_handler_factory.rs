@@ -387,6 +387,7 @@ fn create_handler(
         ResolvedServerProxyConfig::Anytls {
             users,
             close_on_fin,
+            tail_probe,
             padding_scheme,
             udp_enabled,
             fallback,
@@ -415,6 +416,7 @@ fn create_handler(
                 fallback,
             );
             handler.close_on_fin = close_on_fin;
+            handler.tail_probe = tail_probe;
             Box::new(handler)
         }
         ResolvedServerProxyConfig::Naiveproxy { .. } => {

@@ -19,6 +19,88 @@ async fn read_frame(stream: &mut tokio::io::DuplexStream) -> Frame {
     .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn tail_probe_follows_only_a_live_short_idle_reply_once() {
+    for enabled in [false, true] {
+        let (transport, mut peer) = duplex(64 * 1024);
+        let mut session =
+            AnyTlsSession::new_server_test(transport, PaddingFactory::default_factory());
+        assert!(!session.tail_probe);
+        Arc::get_mut(&mut session).unwrap().tail_probe = enabled;
+        let (sender, _receiver) = mpsc::channel(1);
+        session.streams.write().insert(7, sender);
+        let running = session.clone();
+        let task = tokio::spawn(async move { running.process_outgoing().await });
+        let tx = &session.outgoing_tx;
+        let short = Bytes::from_static(b"reply");
+        tx.send((7, short.clone(), None)).await.unwrap();
+        assert_eq!(read_frame(&mut peer).await.data, short);
+        // A second write before the deadline must postpone the first probe.
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tx.send((7, short.clone(), None)).await.unwrap();
+        assert_eq!(read_frame(&mut peer).await.data, short);
+        assert!(
+            timeout(Duration::from_millis(60), peer.read_u8())
+                .await
+                .is_err()
+        );
+        if enabled {
+            // Discarding a sibling's cancelled frame produces no new wire
+            // data. The original deadline must survive without being reset.
+            let cancelled = Arc::new(CancellationToken::new());
+            cancelled.cancel();
+            tx.send((3, short.clone(), Some(cancelled))).await.unwrap();
+            let padding = timeout(Duration::from_millis(40), read_frame(&mut peer))
+                .await
+                .expect("discarded data lost or postponed the probe");
+            assert_eq!((padding.cmd, padding.stream_id), (Command::Waste, 0));
+            assert!(padding.data.is_empty());
+        }
+        assert!(
+            timeout(Duration::from_secs(1), peer.read_u8())
+                .await
+                .is_err()
+        );
+        let bulk = Bytes::from(vec![1; WRITE_BATCH_BYTES - FRAME_HEADER_SIZE]);
+        tx.send((7, bulk.clone(), None)).await.unwrap();
+        assert_eq!(read_frame(&mut peer).await.data, bulk);
+        assert!(
+            timeout(Duration::from_secs(1), peer.read_u8())
+                .await
+                .is_err()
+        );
+        let retired = Arc::new(CancellationToken::new());
+        tx.send((7, short.clone(), Some(retired.clone())))
+            .await
+            .unwrap();
+        assert_eq!(read_frame(&mut peer).await.data, short);
+        retired.cancel();
+        assert!(
+            timeout(Duration::from_secs(1), peer.read_u8())
+                .await
+                .is_err()
+        );
+        tx.send((7, short.clone(), None)).await.unwrap();
+        assert_eq!(read_frame(&mut peer).await.data, short);
+        // Even with legacy half-close semantics, the same numeric ID in
+        // a later generation must not inherit the retired stream's timer.
+        let _old_sender = session.streams.read().get(&7).cloned().unwrap();
+        session
+            .handle_frame(Frame::control(Command::Fin, 7))
+            .await
+            .unwrap();
+        let (replacement, _next_receiver) = mpsc::channel(1);
+        session.streams.write().insert(7, replacement);
+        assert!(
+            timeout(Duration::from_secs(1), peer.read_u8())
+                .await
+                .is_err()
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
+
 #[tokio::test]
 async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
     use std::pin::Pin;
