@@ -9,7 +9,7 @@ use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
 use crate::async_stream::AsyncTargetedMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional;
+use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
@@ -32,6 +32,11 @@ use tokio_util::sync::CancellationToken;
 const CONTROL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 const STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Two default TLS plaintext records, also the Adaptive socket's unsent low-water mark.
+const WRITE_BATCH_BYTES: usize = 32 * 1024;
+// Yield the writer to control traffic even when all queued frames are tiny.
+const WRITE_BATCH_FRAMES: usize = 8;
 
 async fn cancelled_fin(stream: &mut AnyTlsStream) {
     let _ = tokio::time::timeout(Duration::from_millis(250), stream.shutdown()).await;
@@ -82,13 +87,6 @@ pub struct AnyTlsSession {
     /// Padding state (client only)
     send_padding: AtomicBool,
     pkt_counter: AtomicU32,
-
-    /// Buffering state (for initial settings+SYN coalescing)
-    buffering: AtomicBool,
-    buffer: Mutex<Vec<u8>>,
-
-    /// Reusable write buffer to avoid allocations in hot path
-    write_buf: Mutex<BytesMut>,
 
     /// Protocol version negotiation
     peer_version: AtomicU8,
@@ -151,10 +149,6 @@ impl AnyTlsSession {
             is_client: false,
             send_padding: AtomicBool::new(false), // Server doesn't pad by default
             pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
-            // Pre-allocate write buffer for max frame size (64KB + header + some margin)
-            write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
             peer_version: AtomicU8::new(0),
             received_client_settings: AtomicBool::new(false),
             // Stream handling dependencies (always required)
@@ -202,9 +196,6 @@ impl AnyTlsSession {
             is_client: false,
             send_padding: AtomicBool::new(false),
             pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
-            write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
             peer_version: AtomicU8::new(0),
             received_client_settings: AtomicBool::new(false),
             resolver: Arc::new(NativeResolver),
@@ -264,7 +255,7 @@ impl AnyTlsSession {
         let _guard = SessionRunGuard(self);
         let result = tokio::select! {
             result = self.recv_loop() => result,
-            _ = self.process_outgoing() => Ok(()),
+            result = self.process_outgoing() => result,
             _ = self.cancel.cancelled() => Ok(()),
         };
         self.close().await;
@@ -272,39 +263,62 @@ impl AnyTlsSession {
     }
 
     /// Process outgoing data from streams
-    async fn process_outgoing(&self) {
+    async fn process_outgoing(&self) -> io::Result<()> {
         let mut rx = self.outgoing_rx.lock().await;
-
-        while let Some((stream_id, data)) = rx.recv().await {
+        // Only this task drains the data queue. Allocate on first use and
+        // reuse the buffer without sharing a mutex with control frames.
+        let mut wire = BytesMut::new();
+        let mut deferred = None;
+        loop {
+            let mut item = match deferred.take() {
+                Some(item) => item,
+                None => match rx.recv().await {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             if self.is_closed() {
                 break;
             }
-
-            // Check if this is a FIN signal (empty data)
-            if data.is_empty() {
-                // Send FIN frame
-                let frame = Frame::control(Command::Fin, stream_id);
-                if let Err(e) = self.write_frame(&frame).await {
-                    log::debug!("Failed to send FIN for stream {}: {}", stream_id, e);
-                }
-
-                // Remove stream from map
-                let mut streams = self.streams.write();
-                streams.remove(&stream_id);
-            } else {
-                // Send data frame
-                let frame = Frame::data(stream_id, data);
-                if let Err(e) = self.write_frame(&frame).await {
-                    log::debug!("Failed to send data for stream {}: {}", stream_id, e);
+            wire.clear();
+            let mut finished = None;
+            let mut frames = 0;
+            loop {
+                let (stream_id, data) = item;
+                if data.is_empty() {
+                    Frame::control(Command::Fin, stream_id).encode_into(&mut wire)?;
+                    finished = Some(stream_id);
                     break;
                 }
+                Frame::data(stream_id, data).encode_into(&mut wire)?;
+                frames += 1;
+                if wire.len() + FRAME_HEADER_SIZE > WRITE_BATCH_BYTES
+                    || frames == WRITE_BATCH_FRAMES
+                    || self.send_padding.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                // Never wait to fill a batch. Preserve FIFO, including FIN.
+                // A single oversize frame (e.g. a UDP packet) travels alone.
+                let Ok(ready) = rx.try_recv() else { break };
+                if wire.len() + FRAME_HEADER_SIZE + ready.1.len() > WRITE_BATCH_BYTES {
+                    deferred = Some(ready);
+                    break;
+                }
+                item = ready;
+            }
+            self.write_frame(&mut wire).await?;
+            if let Some(stream_id) = finished {
+                self.streams.write().remove(&stream_id);
             }
         }
+        Ok(())
     }
 
     /// Main receive loop - reads frames and dispatches them
     async fn recv_loop(self: &Arc<Self>) -> io::Result<()> {
         let mut buffer = BytesMut::with_capacity(8192);
+        let mut reader = self.reader.lock().await;
 
         // Prepend any initial data that was buffered during auth
         if let Some(initial) = self.initial_data.lock().unwrap().take() {
@@ -325,14 +339,10 @@ impl AnyTlsSession {
             }
 
             // Read more data from connection
-            let n = {
-                let mut reader = self.reader.lock().await;
-                match reader.read_buf(&mut buffer).await {
-                    Ok(0) => return Ok(()), // Connection closed
-                    Ok(n) => n,
-                    Err(e) => return Err(e),
-                }
-            };
+            let n = reader.read_buf(&mut buffer).await?;
+            if n == 0 {
+                return Ok(());
+            }
 
             log::trace!("Read {} bytes from connection", n);
         }
@@ -581,33 +591,8 @@ impl AnyTlsSession {
         Ok(())
     }
 
-    /// Write a frame to the connection with padding applied
-    async fn write_frame(&self, frame: &Frame) -> io::Result<()> {
-        // Use reusable write buffer to avoid allocation
-        let mut write_buf = self.write_buf.lock().await;
-        write_buf.clear();
-        frame.encode_into(&mut write_buf)?;
-
-        // Handle buffering
-        if self.buffering.load(Ordering::Relaxed) {
-            let mut buffer = self.buffer.lock().await;
-            buffer.extend_from_slice(&write_buf);
-            return Ok(());
-        }
-
-        // Flush any buffered data
-        {
-            let mut buffer = self.buffer.lock().await;
-            if !buffer.is_empty() {
-                // Prepend buffered data
-                let mut combined = BytesMut::from(&buffer[..]);
-                combined.extend_from_slice(&write_buf);
-                write_buf.clear();
-                write_buf.extend_from_slice(&combined);
-                buffer.clear();
-            }
-        }
-
+    /// Serialize encoded data and control frames on the same writer.
+    async fn write_frame(&self, write_buf: &mut BytesMut) -> io::Result<()> {
         // Apply padding if enabled
         if self.send_padding.load(Ordering::Relaxed) {
             // Use fetch_add + 1 to match Go's Add() semantics (returns new value)
@@ -625,7 +610,7 @@ impl AnyTlsSession {
 
         // Write directly
         let mut writer = self.writer.lock().await;
-        writer.write_all(&write_buf).await?;
+        writer.write_all(write_buf).await?;
         writer.flush().await
     }
 
@@ -687,7 +672,9 @@ impl AnyTlsSession {
     /// Control frames (Settings, Alert, SYNACK, etc.) should complete quickly.
     /// If they timeout, the connection is likely dead and should be closed.
     async fn write_control_frame(&self, frame: &Frame) -> io::Result<()> {
-        match tokio::time::timeout(CONTROL_FRAME_TIMEOUT, self.write_frame(frame)).await {
+        let mut wire = BytesMut::new();
+        frame.encode_into(&mut wire)?;
+        match tokio::time::timeout(CONTROL_FRAME_TIMEOUT, self.write_frame(&mut wire)).await {
             Ok(result) => result,
             Err(_) => {
                 log::warn!(
@@ -831,9 +818,18 @@ impl AnyTlsSession {
                 drop(routed.prefix);
                 log::debug!("AnyTLS stream {} connected to destination", stream_id);
 
-                // Bidirectional copy
-                let result =
-                    copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
+                // Keep the original 16 KiB upload chunk. A full downstream
+                // read plus the frame header fits in two records, with no
+                // extra record just for the last seven bytes.
+                let result = copy_bidirectional_with_sizes(
+                    &mut stream,
+                    &mut *client_stream,
+                    false,
+                    false,
+                    16 * 1024,
+                    WRITE_BATCH_BYTES - FRAME_HEADER_SIZE,
+                )
+                .await;
 
                 let cancelled = tokio::select! {
                     biased;
