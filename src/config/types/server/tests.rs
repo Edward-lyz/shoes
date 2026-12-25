@@ -127,6 +127,8 @@ fn create_test_server_config_vless() -> ServerConfig {
         transport: Transport::Quic,
         tcp_settings: None,
         quic_settings: Some(ServerQuicConfig {
+            obfs: None,
+            bbr: false,
             certificate_source: None,
             certificate_binding: None,
             key_exchange_groups: Default::default(),
@@ -306,6 +308,8 @@ fn create_test_server_config_hysteria2() -> ServerConfig {
         transport: Transport::Quic,
         tcp_settings: None,
         quic_settings: Some(ServerQuicConfig {
+            obfs: None,
+            bbr: false,
             certificate_source: None,
             certificate_binding: None,
             key_exchange_groups: Default::default(),
@@ -336,6 +340,8 @@ fn create_test_server_config_tuic() -> ServerConfig {
         transport: Transport::Quic,
         tcp_settings: None,
         quic_settings: Some(ServerQuicConfig {
+            obfs: None,
+            bbr: false,
             certificate_source: None,
             certificate_binding: None,
             key_exchange_groups: Default::default(),

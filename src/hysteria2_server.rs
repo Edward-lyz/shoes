@@ -827,6 +827,7 @@ async fn read_varint(
     Ok(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_hysteria2_server(
     bind_address: SocketAddr,
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
@@ -835,13 +836,23 @@ pub async fn start_hysteria2_server(
     resolver: Arc<dyn Resolver>,
     num_endpoints: usize,
     udp_enabled: bool,
+    obfs: Option<&crate::config::quic_client::Obfuscation>,
+    bbr: bool,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
     let memory_bytes = crate::resources::configure_quic(&mut server_config, 4096, 1024);
-    Arc::get_mut(&mut server_config.transport)
-        .unwrap()
+    let transport = Arc::get_mut(&mut server_config.transport).unwrap();
+    let mut mtu = quinn::MtuDiscoveryConfig::default();
+    if obfs.is_some() {
+        // Keep Quinn's default 1452-byte UDP envelope including Salamander's salt.
+        mtu.upper_bound(1452 - crate::quic_client::salamander::OVERHEAD);
+    }
+    if bbr {
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
+    transport
         // HTTP/3 control and QPACK streams are independent of application stream limits.
         .max_concurrent_uni_streams(1024u32.into())
         .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
@@ -850,9 +861,9 @@ pub async fn start_hysteria2_server(
         .initial_mtu(1200)
         .min_mtu(1200)
         // Enable MTU discovery for larger packets on capable networks
-        .mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()))
-        // Enable GSO (Generic Segmentation Offload) for better throughput
-        .enable_segmentation_offload(true)
+        .mtu_discovery_config(Some(mtu))
+        // The existing Salamander adapter requires one datagram per transmit.
+        .enable_segmentation_offload(obfs.is_none())
         // Lower initial RTT estimate for faster initial window growth
         .initial_rtt(Duration::from_millis(100));
 
@@ -861,6 +872,7 @@ pub async fn start_hysteria2_server(
         server_config,
         num_endpoints,
         memory_bytes,
+        obfs,
     )? {
         let resolver = resolver.clone();
         let client_proxy_selector = client_proxy_selector.clone();

@@ -49,6 +49,7 @@ impl QuicListener {
         config: quinn::ServerConfig,
         count: usize,
         memory_bytes: usize,
+        obfs: Option<&crate::config::quic_client::Obfuscation>,
     ) -> std::io::Result<Vec<Self>> {
         let reuse_port = cfg!(all(
             unix,
@@ -68,6 +69,7 @@ impl QuicListener {
                     config.clone(),
                     socket.into(),
                     memory_bytes,
+                    obfs,
                 )?;
                 let _ = QUIC_RETIREMENTS.try_with(|retirements| {
                     retirements.0.lock().push(released);
@@ -197,7 +199,7 @@ mod tests {
         let retirements = QuicRetirements::default();
         let listener = retirements
             .track(async {
-                QuicListener::bind_all("127.0.0.1:0".parse().unwrap(), config, 1, 1)
+                QuicListener::bind_all("127.0.0.1:0".parse().unwrap(), config, 1, 1, None)
                     .unwrap()
                     .pop()
                     .unwrap()
@@ -293,6 +295,7 @@ mod tests {
                 server_config.clone(),
                 4,
                 memory_bytes,
+                None,
             )
             .unwrap()
             .len(),
@@ -305,11 +308,12 @@ mod tests {
                 server_config.clone(),
                 1,
                 memory_bytes,
+                None,
             )
             .is_err()
         );
         let create_listener = |address| {
-            QuicListener::bind_all(address, server_config.clone(), 1, memory_bytes)
+            QuicListener::bind_all(address, server_config.clone(), 1, memory_bytes, None)
                 .unwrap()
                 .pop()
                 .unwrap()

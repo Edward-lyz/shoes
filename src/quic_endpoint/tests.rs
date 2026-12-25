@@ -118,6 +118,7 @@ async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() 
         server_config,
         std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
         1,
+        None,
     )
     .unwrap();
     let address = server.local_addr().unwrap();

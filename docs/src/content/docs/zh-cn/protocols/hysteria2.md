@@ -11,11 +11,22 @@ description: "shoes hysteria2 配置。"
 ## 服务端
 
 ```yaml
+transport: quic
+quic_settings:
+  cert: cert.pem
+  key: key.pem
+  alpn_protocols: [h3]
+  bbr: true # 可选，默认使用 CUBIC
+  obfs: {type: salamander, password: your-obfs-password} # 可选
 protocol:
   type: hysteria2
   password: string
   udp_enabled: true            # Default: true
 ```
+
+默认使用标准 QUIC。需要 Salamander 时，服务端的 `quic_settings.obfs` 和客户端的 `protocol.obfs` 应使用相同的混淆密码。混淆密码和登录密码分开设置。每个监听端口只接受一种封装。启用 Salamander 后，发送端为盐值预留 8 字节并关闭发送分段卸载。
+
+`quic_settings.bbr` 为当前监听器选择 Quinn 的 BBR。服务端告知客户端自动确定速率，未实现固定速率 Brutal，也不沿用 Linux 的 TCP 下行控制。上述两个选项仅用于 HY2 服务端。
 
 <a id="client"></a>
 ## 客户端
@@ -39,9 +50,9 @@ TCP 流和 UDP 关联共享经过身份验证的连接。连接替换永远不�
 
 客户端将解码后的 HTTP/3 身份验证响应首部限制为 16 KiB。H3 在缓冲前检查声明的长度，编码后的 HEADERS 和 PUSH_PROMISE 帧上限为 1 MiB，SETTINGS 帧上限为 64 KiB。H3 逐步丢弃未知帧。每个连接在每个一秒窗口内最多可忽略 4096 个帧，声明的载荷总量不得超过 16 MiB。超过任一上限时，H3 会以 `H3_EXCESSIVE_LOAD` 关闭连接。这些限制不适用于代理 TCP 或 UDP 流量。
 
-拥塞控制是自适应的（Quinn 的默认 CUBIC），未知的接收带宽被通告为零。没有进行残酷的固定带宽协商； `up_mbps`、`down_mbps` 和 0-RTT 选项被拒绝。
+客户端默认使用 Quinn 的 CUBIC，接收带宽未知时声明为零。不支持 Brutal 和固定带宽协商，配置中的 `up_mbps`、`down_mbps` 和 0-RTT 选项会被拒绝。
 
-可选的 `obfs: {type: salamander, password: your-obfs-password}` 使用 Salamander 混淆包装 QUIC 数据报（至少四个密码字节）。对等方必须使用相同的设置。它为每个线路数据报添加了 8 个字节；因此，最小路径 UDP 有效负载为 1208 字节。 shoes' Hysteria2 服务器尚未实现此选项。
+可选的 `obfs: {type: salamander, password: your-obfs-password}` 使用 Salamander 封装 QUIC 数据报。密码至少 4 字节，每个数据报增加 8 字节，路径至少需要支持 1208 字节的 UDP 载荷。
 
 可选端口跳跃使用专用的连接拥有的端点：
 

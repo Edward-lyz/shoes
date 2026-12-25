@@ -1157,6 +1157,7 @@ pub async fn start_tuic_server(
         server_config,
         num_endpoints,
         memory_bytes,
+        None,
     )? {
         let resolver = resolver.clone();
         let client_proxy_selector = client_proxy_selector.clone();

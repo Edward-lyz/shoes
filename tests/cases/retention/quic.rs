@@ -18,6 +18,7 @@ pub(super) async fn exercise(baseline: &Snapshot) {
             server_config.clone(),
             std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
             1024,
+            None,
         )
         .unwrap();
         let bound = server.local_addr().unwrap();

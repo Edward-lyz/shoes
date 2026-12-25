@@ -123,6 +123,10 @@ impl TcpDownlink {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerQuicConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs: Option<super::quic_client::Obfuscation>,
+    #[serde(default, skip_serializing_if = "super::common::is_false")]
+    pub bbr: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_source: Option<String>,
     #[serde(skip)]
     pub certificate_binding: Option<std::sync::Arc<crate::certificates::Source>>,

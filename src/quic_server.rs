@@ -31,6 +31,7 @@ async fn start_quic_server(
         server_config,
         num_endpoints,
         memory_bytes,
+        None,
     )? {
         let resolver = resolver.clone();
         let server_handler = server_handler.clone();
@@ -167,6 +168,8 @@ pub async fn start_quic_servers(
     };
 
     let ServerQuicConfig {
+        obfs,
+        bbr,
         certificate_source: _,
         certificate_binding,
         key_exchange_groups,
@@ -256,6 +259,7 @@ pub async fn start_quic_servers(
                     config,
                     num_endpoints,
                     memory_bytes,
+                    None,
                 )?);
             }
             for endpoint in endpoints {
@@ -309,6 +313,8 @@ pub async fn start_quic_servers(
                     resolver,
                     num_endpoints,
                     udp_enabled,
+                    obfs.as_ref(),
+                    bbr,
                 )
                 .await;
                 collect_started_listeners(&mut handles, result).await?;
@@ -434,6 +440,8 @@ mod tests {
             transport: Transport::Quic,
             tcp_settings: None,
             quic_settings: Some(ServerQuicConfig {
+                obfs: None,
+                bbr: false,
                 certificate_source: None,
                 certificate_binding: None,
                 key_exchange_groups: Default::default(),

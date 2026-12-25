@@ -10,11 +10,28 @@ The field sketches below contain placeholders, not runnable values. Use a comple
 ## Server
 
 ```yaml
+transport: quic
+quic_settings:
+  cert: cert.pem
+  key: key.pem
+  alpn_protocols: [h3]
+  bbr: true # Optional. The default is CUBIC.
+  obfs: {type: salamander, password: your-obfs-password} # Optional
 protocol:
   type: hysteria2
   password: string
   udp_enabled: true            # Default: true
 ```
+
+The HY2 server accepts plain QUIC by default. For a client using Salamander,
+set the same obfuscation password under the server's `quic_settings.obfs`
+and the client's `protocol.obfs`. Keep it separate from the login password.
+Each listener accepts a single framing mode. With Salamander, the server
+reserves eight bytes for the salt and disables transmit segmentation.
+
+`quic_settings.bbr` selects Quinn's BBR sender on this listener. The server
+advertises automatic rate selection. It does not implement fixed-rate Brutal
+or inherit the Linux TCP downlink policy. Both settings are HY2-specific.
 
 ## Client
 
@@ -57,8 +74,7 @@ implemented; `up_mbps`, `down_mbps`, and 0-RTT options are rejected.
 Optional `obfs: {type: salamander, password: your-obfs-password}` wraps QUIC
 datagrams with Salamander obfuscation (minimum four password bytes). The peer
 must use the same setting. It adds eight bytes per wire datagram; the minimum
-path UDP payload is therefore 1208 bytes. shoes' Hysteria2 server does not yet
-implement this option.
+path UDP payload is therefore 1208 bytes.
 
 Optional port hopping uses a dedicated connection-owned endpoint:
 

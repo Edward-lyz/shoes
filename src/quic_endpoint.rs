@@ -100,16 +100,17 @@ impl QuicEndpoint {
         socket: std::net::UdpSocket,
         memory_bytes: usize,
     ) -> io::Result<Self> {
-        Self::with_release(config, socket, memory_bytes, None)
+        Self::with_release(config, socket, memory_bytes, None, None)
     }
 
     pub fn listen(
         config: quinn::ServerConfig,
         socket: std::net::UdpSocket,
         memory_bytes: usize,
+        obfs: Option<&crate::config::quic_client::Obfuscation>,
     ) -> io::Result<(Self, oneshot::Receiver<()>)> {
         let (release, released) = oneshot::channel();
-        let endpoint = Self::with_release(Some(config), socket, memory_bytes, Some(release))?;
+        let endpoint = Self::with_release(Some(config), socket, memory_bytes, Some(release), obfs)?;
         Ok((endpoint, released))
     }
 
@@ -118,13 +119,16 @@ impl QuicEndpoint {
         socket: std::net::UdpSocket,
         memory_bytes: usize,
         release: Option<oneshot::Sender<()>>,
+        obfs: Option<&crate::config::quic_client::Obfuscation>,
     ) -> io::Result<Self> {
-        Self::with_abstract_socket(
-            config,
-            quinn::TokioRuntime.wrap_udp_socket(socket)?,
-            memory_bytes,
-            release,
-        )
+        let socket = quinn::TokioRuntime.wrap_udp_socket(socket)?;
+        let socket = match obfs {
+            Some(obfs) => {
+                crate::quic_client::salamander::Salamander::wrap(socket, obfs.password().clone())
+            }
+            None => socket,
+        };
+        Self::with_abstract_socket(config, socket, memory_bytes, release)
     }
 
     pub(crate) fn with_abstract_socket(

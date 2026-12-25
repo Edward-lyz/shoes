@@ -5,6 +5,8 @@ shoes is a high-performance multi-protocol proxy server written in Rust.
 This fork adds an opt-in [Linux TCP downlink controller](ADAPTIVE_TCP.md)
 for existing TCP clients. It supports BBR, a shared TCP Brutal v2 target,
 and adaptive per-peer pacing. Existing configurations keep their OS defaults.
+The [HY2 listener](docs/src/content/docs/protocols/hysteria2.md) also supports
+Salamander and optional Quinn BBR. Both transports can share one configuration.
 
 Documentation: [shoes-rs.github.io](https://shoes-rs.github.io/) for installation,
 configuration, protocol reference, CLI usage, and complete examples. Available

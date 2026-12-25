@@ -1300,6 +1300,24 @@ fn resolve_server_config(
     }
     // First handle QUIC settings certificates
     if let Some(ref mut quic_settings) = server_config.quic_settings {
+        if (quic_settings.obfs.is_some() || quic_settings.bbr)
+            && !matches!(server_config.protocol, ServerProxyConfig::Hysteria2 { .. })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "quic_settings.obfs and bbr require a Hysteria2 server",
+            ));
+        }
+        if quic_settings
+            .obfs
+            .as_ref()
+            .is_some_and(|obfs| obfs.password().0.len() < 4)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Salamander password must contain at least 4 bytes",
+            ));
+        }
         if let ServerProxyConfig::TuicV5 {
             zero_rtt_handshake, ..
         } = &server_config.protocol
