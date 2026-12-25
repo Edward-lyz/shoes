@@ -22,6 +22,9 @@ const TCP_BRUTAL_VERSION: libc::c_int = 23302;
 const CWND_GAIN: u32 = 20; // Module default: two bandwidth-delay products, in tenths.
 const KBPS: u64 = 1_000 / 8; // Kernel rate unit is bytes/s.
 const TICK: Duration = Duration::from_millis(500);
+// The pool can outlive a radio handover. Six quiet ticks retire a stale low
+// target without treating normal gaps between ACKs as new sessions.
+const QUIET_RESET: Duration = Duration::from_secs(3);
 
 fn set_target(socket: &Socket, group: u64, rate: u64) -> io::Result<()> {
     let mut params = [0u8; 20];
@@ -222,19 +225,30 @@ impl Controller {
             }
             self.peers
                 .entry(address)
-                .or_insert_with(|| Peer {
-                    id,
-                    rate: target,
-                    since: Instant::now(),
-                    members: Vec::new(),
-                    previous: None,
-                    min_window: TICK,
-                    cooldown: 0,
-                    slow_start: true,
+                .or_insert_with(|| {
+                    let now = Instant::now();
+                    info!(
+                        "TCP downlink start group={id:016x} target_kbps={}",
+                        target / KBPS
+                    );
+                    Peer {
+                        id,
+                        rate: target,
+                        start: target,
+                        recover_to: target,
+                        since: now,
+                        last_busy: now,
+                        members: Vec::new(),
+                        previous: None,
+                        min_window: TICK,
+                        cooldown: false,
+                    }
                 })
                 .members
                 .push(Member {
                     socket: Arc::downgrade(&socket),
+                    rto_recoveries: previous.tcpi_total_rto_recoveries,
+                    backoff_count: previous.tcpi_retransmits,
                     previous: Some((Instant::now(), previous)),
                 });
             socket
@@ -259,24 +273,31 @@ impl Controller {
 
 struct Member {
     socket: Weak<Socket>,
+    // Preserve the episode baseline even when a missed sample invalidates rates.
+    rto_recoveries: u16,
+    backoff_count: u8,
     previous: Option<(Instant, tcp_info)>,
 }
 
 struct Peer {
     id: u64,
     rate: u64,
+    start: u64,
+    recover_to: u64,
     since: Instant,
+    last_busy: Instant,
     members: Vec<Member>,
     previous: Option<Window>,
     min_window: Duration,
-    cooldown: u8,
-    slow_start: bool,
+    cooldown: bool,
 }
 
 struct Window {
     target: u64,
     delivered: u64,
     retrans_pct: u64,
+    queued: bool,
+    timeouts: usize,
 }
 
 impl Window {
@@ -304,11 +325,15 @@ impl Peer {
         let mut delivered_bytes = 0;
         let mut sent = 0;
         let mut repeated = 0;
-        let mut backlogged = false;
+        let mut pending = 0u64;
         let mut can_measure = false;
         let mut base = 0;
         let mut delay = 0;
-        let mut queue = false;
+        let mut loaded_bytes = 0u64;
+        let mut queued_bytes = 0u64;
+        let mut timeouts = 0;
+        let mut stalled = false;
+        let mut complete = true;
         let mut active = None;
         self.members.retain_mut(|member| {
             let Some(socket) = member.socket.upgrade() else {
@@ -317,24 +342,56 @@ impl Peer {
             let Ok(current) = snapshot(&socket) else {
                 // Do not charge several intervals to a single window on recovery.
                 member.previous = None;
+                complete = false;
                 return true;
             };
+            active = Some(socket);
             let old = member.previous.replace((now, current));
             let bytes = old.as_ref().map_or(0, |(_, old)| {
                 current.tcpi_bytes_sent.saturating_sub(old.tcpi_bytes_sent)
             });
             let waiting = current.tcpi_notsent_bytes > current.tcpi_snd_mss;
-            backlogged |= waiting;
+            pending += u64::from(current.tcpi_notsent_bytes);
+            // Count recovery episodes, not each retry of a single timeout.
+            // Older kernels leave the cumulative recovery counter at zero.
+            let retries = current.tcpi_retransmits;
+            let episodes = current.tcpi_total_rto_recoveries;
+            if episodes != member.rto_recoveries
+                || (episodes == 0
+                    && retries != 0
+                    && (member.backoff_count == 0 || retries < member.backoff_count))
+            {
+                timeouts += 1;
+            }
+            member.rto_recoveries = episodes;
+            member.backoff_count = retries;
+            if retries != 0 {
+                // Do not also count the same stalled sender as a queue or plateau.
+                stalled = true;
+                return true;
+            }
             let min_rtt = current.tcpi_min_rtt;
             if (waiting || bytes > 0) && min_rtt > 0 && min_rtt != u32::MAX {
-                // Each active socket has its own jitter tolerance. A long
-                // route must not hide a queue on a shorter one in the same group.
+                // One tiny RPC on a noisy radio cannot throttle an entire NAT.
+                // Weigh only senders with demand. Allow 40 ms or 1/4 RTT and
+                // two deviations of jitter, capped at twice the base tolerance.
                 let extra = current.tcpi_rtt.saturating_sub(min_rtt);
-                queue |= extra > 20_000.max(min_rtt / 8);
+                let tolerance = 40_000.max(min_rtt / 4);
+                let threshold = current
+                    .tcpi_rttvar
+                    .saturating_mul(2)
+                    .clamp(tolerance, tolerance * 2);
+                if waiting {
+                    loaded_bytes += bytes;
+                    if extra > threshold {
+                        queued_bytes += bytes;
+                    }
+                }
                 base = base.max(min_rtt);
                 delay = delay.max(extra);
             }
             let Some((previous_at, old)) = old else {
+                complete = false;
                 return true;
             };
             if bytes == 0 {
@@ -362,25 +419,40 @@ impl Peer {
             repeated += current
                 .tcpi_bytes_retrans
                 .saturating_sub(old.tcpi_bytes_retrans);
-            active = Some(socket);
             true
         });
-        let Some(socket) = active.filter(|_| backlogged && (can_measure || queue)) else {
-            // Short replies and idle sessions do not measure path capacity.
-            self.previous = None;
-            return;
-        };
+        let Some(socket) = active else { return };
         // Wait at least two feedback rounds on a long path before another probe.
-        self.min_window = Duration::from_micros(2 * u64::from(base));
+        self.min_window = TICK.max(Duration::from_micros(2 * u64::from(base)));
         let delivered = (delivered_bytes as f64 / elapsed.as_secs_f64()) as u64;
         let retrans_pct = repeated.saturating_mul(100) / sent.max(1);
         let window = Window {
             target: self.rate,
             delivered,
             retrans_pct,
+            queued: queued_bytes > 0 && queued_bytes * 2 >= loaded_bytes,
+            timeouts,
         };
-        let (candidate, reason) = self.next_target(&window, queue);
-        self.previous = Some(window);
+        let (candidate, reason) = if timeouts != 0 || (complete && (can_measure || window.queued)) {
+            self.last_busy = now;
+            let decision = self.next_target(&window);
+            self.previous = Some(window);
+            decision
+        } else {
+            self.previous = None;
+            if !complete || stalled || pending > 0 {
+                self.last_busy = now;
+                return;
+            }
+            if self.rate >= self.start || now.duration_since(self.last_busy) < QUIET_RESET {
+                return;
+            }
+            // Re-arm the high starting target even if pooled connections live on.
+            self.cooldown = false;
+            self.recover_to = self.start;
+            (self.start, "idle-reset")
+        };
+        let old_rate = self.rate;
         let next = candidate.clamp(floor, ceiling);
         if next != self.rate {
             // The v2 kernel group shares one rate. Only one live member needs an update.
@@ -391,31 +463,33 @@ impl Peer {
             self.rate = next;
         }
         info!(
-            "TCP downlink {reason} sockets={} target_kbps={} delivered_kbps={} queue_us={delay} retrans_pct={retrans_pct}",
+            "TCP downlink {reason} group={:016x} sockets={} from_kbps={} target_kbps={} delivered_kbps={} base_us={base} queue_us={delay} queued_bytes={queued_bytes} loaded_bytes={loaded_bytes} pending={pending} retrans_pct={retrans_pct} rto_sockets={timeouts}",
+            self.id,
             self.members.len(),
+            old_rate / KBPS,
             self.rate / KBPS,
             delivered / KBPS
         );
     }
 
-    fn next_target(&mut self, window: &Window, queue: bool) -> (u64, &'static str) {
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
-            return (self.rate, "hold");
+    fn next_target(&mut self, window: &Window) -> (u64, &'static str) {
+        // A new RTO is a hard error, including during recovery. A timer that
+        // remains in backoff does not retrigger a cut on every poll.
+        if window.timeouts > 0 {
+            self.recover_to = self.start;
+            self.cooldown = true;
+            return (self.rate / 2, "halve-rto");
         }
-        // A high *level* of retransmission is not enough to infer congestion.
-        // Roll back a probe only if retransmission rose by five percentage
-        // points without even a 3% gain. A shallow policer may show no queue.
-        if let Some(prior) = &self.previous
-            && !queue
-            && self.rate > prior.target
-            && window.delivered * 100 < prior.delivered * 103
-            && window.retrans_pct >= prior.retrans_pct + 5
-        {
-            self.slow_start = false;
-            self.cooldown = 2;
-            return (prior.target, "rollback");
+        if std::mem::take(&mut self.cooldown) {
+            return (self.rate, "settle");
         }
+        // Loss alone is ambiguous. A failed upward probe must add at least
+        // five points of retransmission without even a 3% delivery gain.
+        let failed_probe = self.previous.as_ref().is_some_and(|prior| {
+            self.rate > prior.target
+                && window.delivered * 100 < prior.delivered * 103
+                && window.retrans_pct >= prior.retrans_pct + 5
+        });
         // A shortfall while delivery is still ramping up is not a plateau.
         // Compare two windows at the same rate and allow 10% sample jitter.
         let plateau = window.underfilled()
@@ -424,21 +498,37 @@ impl Peer {
                     && prior.target == window.target
                     && window.delivered * 10 <= prior.delivered * 11
             });
-        if queue || plateau {
-            // Drain with 5% spare capacity and bound any one cut to 50%.
-            // Leave two windows for packets sent at the old rate to clear.
-            self.slow_start = false;
-            self.cooldown = 2;
-            return (
-                (window.delivered * 95 / 100).clamp(self.rate / 2, self.rate * 95 / 100),
-                "drain",
-            );
+        // When the bottleneck delivers more than the new target the previous
+        // queue is already draining. Do not halve again for that same backlog.
+        let persistent_queue = window.queued
+            && window.delivered <= window.target
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.queued && p.target == window.target);
+        if failed_probe || plateau || persistent_queue {
+            // Bounce back to the observed delivery rate before probing above
+            // the bottleneck again. A long-lived queue must not be doubled into.
+            self.recover_to = window.delivered.min(self.start);
+            self.cooldown = true;
+            let reason = if failed_probe {
+                "halve-loss"
+            } else if plateau {
+                "halve-stall"
+            } else {
+                "halve-queue"
+            };
+            return (self.rate / 2, reason);
+        }
+        if window.queued {
+            return (self.rate, "watch-queue");
         }
         if window.delivered >= window.expected() * 4 / 5 {
-            // Discover the initial rate quickly (+40%), then probe gently (+5%).
-            // Loss compensation is already included in the kernel pacing rate.
-            let percent = if self.slow_start { 40 } else { 5 };
-            return (self.rate + self.rate * percent / 100, "probe");
+            if self.rate < self.recover_to {
+                return ((self.rate * 2).min(self.recover_to), "recover");
+            }
+            // Beyond a recently delivered rate probe by 25% per good window.
+            return (self.rate + self.rate / 4, "probe");
         }
         (self.rate, "hold")
     }
