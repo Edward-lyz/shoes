@@ -472,10 +472,8 @@ async fn udp_failures_without_sniffing_distinguish_policy_blocks_from_dial_error
         assert_eq!(status.cmd, Command::SynAck);
         assert_eq!(status.stream_id, 1);
         assert_eq!(status.data.as_ref(), message.as_bytes());
-        assert_eq!(
-            session.outgoing_rx.lock().await.try_recv().unwrap(),
-            (1, Bytes::new())
-        );
+        let (id, data, _) = session.outgoing_rx.lock().await.try_recv().unwrap();
+        assert_eq!((id, data), (1, Bytes::new()));
         assert!(!session.is_closed());
         drop(session);
         let mut extra = Vec::new();
@@ -506,7 +504,7 @@ async fn udp_optimistic_failures_wait_for_fin_or_close_the_session() {
             while session.outgoing_tx.capacity() > 0 {
                 session
                     .outgoing_tx
-                    .try_send((2, Bytes::from_static(b"sibling")))
+                    .try_send((2, Bytes::from_static(b"sibling"), None))
                     .unwrap();
             }
             let (sender, receiver) = mpsc::channel(1);
@@ -563,7 +561,7 @@ async fn udp_optimistic_failures_wait_for_fin_or_close_the_session() {
             if drain {
                 let mut outgoing = session.outgoing_rx.lock().await;
                 loop {
-                    let (id, data) = outgoing.try_recv().unwrap();
+                    let (id, data, _) = outgoing.try_recv().unwrap();
                     if id == 1 {
                         assert!(data.is_empty());
                         break;
@@ -743,6 +741,126 @@ impl crate::tcp::socket_connector::SocketConnector for TestConnector {
 }
 
 #[tokio::test]
+async fn cancelled_download_releases_origin_before_reused_session_upload() {
+    use crate::client_proxy_chain::ClientChainGroup;
+    use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use tokio::net::TcpListener;
+
+    timeout(Duration::from_secs(5), async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver);
+        let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
+            crate::option_util::OneOrSome::One(crate::config::ResolvedClientHop::Single(
+                crate::config::test_support::client(crate::config::ClientConfig::default()),
+            )),
+            resolver.clone(),
+        )
+        .unwrap();
+        let selector = Arc::new(ClientProxySelector::new(vec![ConnectRule::new(
+            vec![crate::address::NetLocationMask::ANY],
+            ConnectAction::new_allow(None, ClientChainGroup::new(vec![chain])),
+        )]));
+        let (transport, mut peer) = duplex(4096);
+        let mut session = AnyTlsSession::new_server_with_initial_data(
+            transport,
+            PaddingFactory::default_factory(),
+            resolver,
+            selector,
+            false,
+            "test".into(),
+            None,
+        );
+        Arc::get_mut(&mut session).unwrap().close_on_fin = true;
+        session
+            .received_client_settings
+            .store(true, Ordering::Relaxed);
+        session.peer_version.store(2, Ordering::Relaxed);
+        let runner = session.clone();
+        let task = tokio::spawn(async move { runner.run().await });
+        let mut addr = vec![1, 127, 0, 0, 1];
+        addr.extend_from_slice(&origin.local_addr().unwrap().port().to_be_bytes());
+        let addr = Bytes::from(addr);
+        peer.write_all(&Frame::control(Command::Syn, 1).encode())
+            .await
+            .unwrap();
+        peer.write_all(&Frame::data(1, addr.clone()).encode())
+            .await
+            .unwrap();
+        let (mut download, _) = origin.accept().await.unwrap();
+        assert_eq!(read_frame(&mut peer).await.cmd, Command::SynAck);
+        download.write_all(b"download").await.unwrap();
+        assert_eq!(&read_frame(&mut peer).await.data[..], b"download");
+
+        // Hold the carrier writer until multiple batches have accumulated.
+        let writer = session.writer.lock().await;
+        download
+            .write_all(&vec![b'x'; 6 * WRITE_BATCH_BYTES])
+            .await
+            .unwrap();
+        while session.outgoing_tx.max_capacity() - session.outgoing_tx.capacity() < 2 {
+            tokio::task::yield_now().await;
+        }
+        // Simulate another origin that has stopped consuming uploads. The
+        // carrier must still see the FINs behind the full inbox.
+        let (blocked, mut stalled) = mpsc::channel(STREAM_CHANNEL_BUFFER);
+        session.streams.write().insert(3, blocked);
+        for _ in 0..=STREAM_CHANNEL_BUFFER {
+            peer.write_all(&Frame::data(3, Bytes::from_static(b"x")).encode())
+                .await
+                .unwrap();
+        }
+        peer.write_all(&Frame::control(Command::Fin, 3).encode())
+            .await
+            .unwrap();
+        // The old origin deliberately keeps its write side open after peer FIN.
+        // The client starts uploading on the same carrier without waiting for it.
+        peer.write_all(&Frame::control(Command::Fin, 1).encode())
+            .await
+            .unwrap();
+        peer.write_all(&Frame::control(Command::Syn, 2).encode())
+            .await
+            .unwrap();
+        peer.write_all(&Frame::data(2, addr).encode())
+            .await
+            .unwrap();
+        let (mut upload, _) = origin.accept().await.unwrap();
+        timeout(Duration::from_secs(1), async {
+            while session.stream_tasks.lock().contains_key(&1) || !stalled.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled stream retained its socket or inbox reservation");
+        assert_eq!(stalled.len(), STREAM_CHANNEL_BUFFER);
+        stalled.close();
+        drop(writer);
+        // Only a single batch already in the write path can precede SYNACK.
+        let mut stale = 0;
+        let mut ack = read_frame(&mut peer).await;
+        while ack.cmd == Command::Psh && ack.stream_id == 1 {
+            stale += FRAME_HEADER_SIZE + ack.data.len();
+            assert!(stale <= WRITE_BATCH_BYTES, "queued download survived FIN");
+            ack = read_frame(&mut peer).await;
+        }
+        assert_eq!((ack.cmd, ack.stream_id), (Command::SynAck, 2));
+        peer.write_all(&Frame::data(2, Bytes::from_static(b"upload")).encode())
+            .await
+            .unwrap();
+        let mut received = [0; 6];
+        upload.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"upload");
+        upload.write_all(b"ok").await.unwrap();
+        let response = read_frame(&mut peer).await;
+        assert_eq!(response.stream_id, 2);
+        assert_eq!(&response.data[..], b"ok");
+        session.close().await;
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
     #[derive(Clone, Copy, Debug)]
     enum Phase {
@@ -858,7 +976,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
             while session.outgoing_tx.capacity() > 0 {
                 session
                     .outgoing_tx
-                    .try_send((2, Bytes::from_static(b"queued")))
+                    .try_send((2, Bytes::from_static(b"queued"), None))
                     .unwrap();
             }
             let (sender, receiver) = mpsc::channel(1);
@@ -961,7 +1079,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
             if drain {
                 let mut outgoing = session.outgoing_rx.lock().await;
                 loop {
-                    let (id, data) = outgoing.recv().await.unwrap();
+                    let (id, data, _) = outgoing.recv().await.unwrap();
                     if id == 1 {
                         assert!(
                             data.is_empty(),

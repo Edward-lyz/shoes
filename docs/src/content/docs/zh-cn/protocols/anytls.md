@@ -17,11 +17,16 @@ protocol:
     - name: string?            # Optional display name
       password: string         # User password
   udp_enabled: true            # Default: true (enables UDP over TCP)
+  close_on_fin: true           # 可选，默认 false
   padding_scheme: [string]?    # Optional custom padding (e.g., ["stop=8", "0=30-30"])
   fallback: string?            # Optional fallback destination for failed auth
 ```
 
 AnyTLS是一种基于TLS的具有流量混淆的复用代理协议。应在 TLS 或 Reality 内使用。
+
+若客户端用 AnyTLS FIN 取消 TCP 流后立刻复用底层连接，可设置 `close_on_fin: true`。
+服务端会停止该流的拨号或双向转发，防止旧下载继续占用共享连接。正在发送的控制帧
+可正常写完，其他逻辑流不受影响。依赖半关闭后继续接收应答的客户端应保留默认值。
 
 
 <a id="client"></a>

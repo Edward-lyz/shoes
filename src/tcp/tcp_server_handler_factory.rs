@@ -386,6 +386,7 @@ fn create_handler(
         }
         ResolvedServerProxyConfig::Anytls {
             users,
+            close_on_fin,
             padding_scheme,
             udp_enabled,
             fallback,
@@ -405,14 +406,16 @@ fn create_handler(
 
             // AnyTLS handles its logical streams internally, so it needs the proxy
             // provider directly (it won't inherit from outer handler through TcpForward)
-            Box::new(AnyTlsServerHandler::new(
+            let mut handler = AnyTlsServerHandler::new(
                 users,
                 padding,
                 resolver.clone(),
                 Arc::clone(client_proxy_selector),
                 udp_enabled,
                 fallback,
-            ))
+            );
+            handler.close_on_fin = close_on_fin;
+            Box::new(handler)
         }
         ResolvedServerProxyConfig::Naiveproxy { .. } => {
             return Err(std::io::Error::new(

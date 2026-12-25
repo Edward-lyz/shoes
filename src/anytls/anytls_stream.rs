@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use tokio_util::sync::PollSender;
 
 use super::anytls_client_pool::SessionPool;
@@ -148,9 +149,13 @@ pub const STREAM_CHANNEL_BUFFER: usize = 16;
 /// Writes larger than this must be chunked into multiple frames
 const MAX_FRAME_DATA_SIZE: usize = 65535;
 
+// A server frame may outlive the task that enqueued it. Carry the stream's
+// retirement signal with it rather than looking up a potentially reused ID.
+pub(super) type ServerItem = (u32, Bytes, Option<Arc<CancellationToken>>);
+
 enum WriteChannel {
     Closed,
-    Server(PollSender<(u32, Bytes)>),
+    Server(PollSender<ServerItem>),
     Client {
         sender: PollSender<OutgoingMessage>,
         flush: Option<oneshot::Receiver<()>>,
@@ -173,10 +178,10 @@ impl WriteChannel {
         }
     }
 
-    fn send_item(&mut self, (stream_id, data): (u32, Bytes)) -> Result<(), ()> {
+    fn send_item(&mut self, (stream_id, data, retired): ServerItem) -> Result<(), ()> {
         match self {
             Self::Closed => Err(()),
-            Self::Server(sender) => sender.send_item((stream_id, data)).map_err(|_| ()),
+            Self::Server(sender) => sender.send_item((stream_id, data, retired)).map_err(|_| ()),
             Self::Client { sender, .. } => {
                 let message = if data.is_empty() {
                     OutgoingMessage::Fin { stream_id }
@@ -188,13 +193,17 @@ impl WriteChannel {
         }
     }
 
-    fn try_send_fin(&mut self, stream_id: u32) -> Result<(), ()> {
+    fn try_send_fin(
+        &mut self,
+        stream_id: u32,
+        retired: Option<Arc<CancellationToken>>,
+    ) -> Result<(), ()> {
         match self {
             Self::Closed => Err(()),
             Self::Server(sender) => sender
                 .get_ref()
                 .ok_or(())?
-                .try_send((stream_id, Bytes::new()))
+                .try_send((stream_id, Bytes::new(), retired))
                 .map_err(|_| ()),
             Self::Client { sender, .. } => sender
                 .get_ref()
@@ -230,6 +239,7 @@ impl WriteChannel {
 /// Uses bounded channels with backpressure to prevent OOM during
 /// speed-mismatched transfers.
 pub struct AnyTlsStream {
+    pub(super) peer_close: Option<Arc<CancellationToken>>,
     pub(super) peer: Option<std::net::SocketAddr>,
     /// Stream ID (unique within session)
     id: u32,
@@ -275,11 +285,12 @@ impl AnyTlsStream {
     pub fn new(
         id: u32,
         data_rx: mpsc::Receiver<Bytes>,
-        data_tx: mpsc::Sender<(u32, Bytes)>,
+        data_tx: mpsc::Sender<ServerItem>,
         session_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
             id,
+            peer_close: None,
             data_rx,
             read_buffer: Bytes::new(),
             read_offset: 0,
@@ -309,6 +320,7 @@ impl AnyTlsStream {
     ) -> Self {
         Self {
             id,
+            peer_close: None,
             data_rx,
             read_buffer: Bytes::new(),
             read_offset: 0,
@@ -356,7 +368,9 @@ impl AnyTlsStream {
     /// For proper shutdown semantics, use `poll_shutdown` which blocks until FIN is sent.
     fn send_fin_best_effort(&self, write: &mut WriteChannel) {
         // Don't abort pending data - just try to send FIN if there's room
-        if write.try_send_fin(self.id).is_err()
+        if write
+            .try_send_fin(self.id, self.peer_close.clone())
+            .is_err()
             && let Some(session) = &self._session_keepalive
         {
             session.close();
@@ -475,7 +489,10 @@ impl AsyncWrite for AnyTlsStream {
                 let write_len = buf.len().min(MAX_FRAME_DATA_SIZE);
                 let data = Bytes::copy_from_slice(&buf[..write_len]);
                 let id = self.id;
-                match completion.write.send_item((id, data)) {
+                match completion
+                    .write
+                    .send_item((id, data, self.peer_close.clone()))
+                {
                     Ok(()) => Poll::Ready(Ok(write_len)),
                     Err(_) => Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -542,7 +559,7 @@ impl AsyncWrite for AnyTlsStream {
             let id = self.id;
             completion
                 .write
-                .send_item((id, Bytes::new()))
+                .send_item((id, Bytes::new(), self.peer_close.clone()))
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
             self.fin_sent = true;
         }
@@ -622,7 +639,7 @@ mod tests {
         stream.write_all(b"hello").await.unwrap();
 
         // Verify data was sent to channel
-        let (stream_id, data) = data_rx.recv().await.unwrap();
+        let (stream_id, data, _) = data_rx.recv().await.unwrap();
         assert_eq!(stream_id, 1);
         assert_eq!(data.as_ref(), b"hello");
     }
@@ -702,7 +719,7 @@ mod tests {
         stream.shutdown().await.unwrap();
 
         // Should receive empty bytes (FIN signal)
-        let (stream_id, data) = data_rx.recv().await.unwrap();
+        let (stream_id, data, _) = data_rx.recv().await.unwrap();
         assert_eq!(stream_id, 42);
         assert!(data.is_empty());
     }
@@ -730,9 +747,9 @@ mod tests {
         write_future.await.unwrap();
 
         // Verify remaining messages
-        let (_, data) = data_rx.recv().await.unwrap();
+        let (_, data, _) = data_rx.recv().await.unwrap();
         assert_eq!(data.as_ref(), b"msg2");
-        let (_, data) = data_rx.recv().await.unwrap();
+        let (_, data, _) = data_rx.recv().await.unwrap();
         assert_eq!(data.as_ref(), b"msg3");
     }
 
@@ -753,18 +770,18 @@ mod tests {
         let shutdown_future = stream.shutdown();
 
         // Drain one message to make room for FIN
-        let (_, data1) = data_rx.recv().await.unwrap();
+        let (_, data1, _) = data_rx.recv().await.unwrap();
         assert_eq!(data1.as_ref(), b"msg1");
 
         // Now shutdown should complete
         shutdown_future.await.unwrap();
 
         // Verify data was received before FIN
-        let (_, data2) = data_rx.recv().await.unwrap();
+        let (_, data2, _) = data_rx.recv().await.unwrap();
         assert_eq!(data2.as_ref(), b"msg2");
 
         // FIN should be last (empty bytes)
-        let (stream_id, fin) = data_rx.recv().await.unwrap();
+        let (stream_id, fin, _) = data_rx.recv().await.unwrap();
         assert_eq!(stream_id, 1);
         assert!(fin.is_empty(), "FIN should be empty bytes");
     }
@@ -787,16 +804,16 @@ mod tests {
         stream.shutdown().await.unwrap();
 
         // Verify order: data1, data2, data3, FIN
-        let (_, d1) = data_rx.recv().await.unwrap();
+        let (_, d1, _) = data_rx.recv().await.unwrap();
         assert_eq!(d1.as_ref(), b"data1");
 
-        let (_, d2) = data_rx.recv().await.unwrap();
+        let (_, d2, _) = data_rx.recv().await.unwrap();
         assert_eq!(d2.as_ref(), b"data2");
 
-        let (_, d3) = data_rx.recv().await.unwrap();
+        let (_, d3, _) = data_rx.recv().await.unwrap();
         assert_eq!(d3.as_ref(), b"data3");
 
-        let (_, fin) = data_rx.recv().await.unwrap();
+        let (_, fin, _) = data_rx.recv().await.unwrap();
         assert!(fin.is_empty(), "FIN should be last and empty");
     }
 

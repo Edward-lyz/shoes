@@ -5,7 +5,7 @@
 
 use crate::address::{Address, NetLocation};
 use crate::anytls::anytls_padding::{CHECK_MARK, PaddingFactory, append_padding};
-use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
+use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER, ServerItem};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
 use crate::async_stream::AsyncTargetedMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
@@ -17,8 +17,9 @@ use crate::socks_handler::read_location_direct;
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream};
 use crate::vless::VlessMessageStream;
 use bytes::{Bytes, BytesMut};
+use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::{Mutex as SyncMutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -52,6 +53,24 @@ async fn setup_timeout<T>(
 
 struct SessionRunGuard<'a>(&'a AnyTlsSession);
 
+type StreamTask = (JoinHandle<()>, Option<Arc<CancellationToken>>);
+
+// Reserve only when a stream has actually exhausted its inbox. One reservation
+// per blocked stream preserves FIFO without spawning a task per frame.
+async fn reserve_inbox(
+    id: u32,
+    tx: mpsc::Sender<Bytes>,
+    retired: CancellationToken,
+) -> Option<(u32, Option<mpsc::OwnedPermit<Bytes>>)> {
+    // Only recv_loop polls these futures and retires queues. Check cancellation
+    // first so a newly freed permit can never consume a reused ID's data.
+    tokio::select! {
+        biased;
+        _ = retired.cancelled() => None,
+        permit = tx.reserve_owned() => Some((id, permit.ok())),
+    }
+}
+
 impl Drop for SessionRunGuard<'_> {
     fn drop(&mut self) {
         self.0.close_state();
@@ -68,11 +87,12 @@ pub struct AnyTlsSession {
     streams: RwLock<HashMap<u32, mpsc::Sender<Bytes>>>,
 
     /// Active stream handler tasks (for cancellation on session close)
-    stream_tasks: SyncMutex<HashMap<u32, JoinHandle<()>>>,
+    stream_tasks: SyncMutex<HashMap<u32, StreamTask>>,
+    pub(super) close_on_fin: bool,
 
     /// Channel for receiving outgoing data from streams (bounded for backpressure)
-    outgoing_rx: Mutex<mpsc::Receiver<(u32, Bytes)>>,
-    outgoing_tx: mpsc::Sender<(u32, Bytes)>,
+    outgoing_rx: Mutex<mpsc::Receiver<ServerItem>>,
+    outgoing_tx: mpsc::Sender<ServerItem>,
 
     /// Session state
     is_closed: Arc<AtomicBool>,
@@ -141,6 +161,7 @@ impl AnyTlsSession {
             writer: Mutex::new(Box::new(writer)),
             streams: RwLock::new(HashMap::new()),
             stream_tasks: SyncMutex::new(HashMap::new()),
+            close_on_fin: false,
             outgoing_rx: Mutex::new(outgoing_rx),
             outgoing_tx,
             is_closed: Arc::new(AtomicBool::new(false)),
@@ -188,6 +209,7 @@ impl AnyTlsSession {
             writer: Mutex::new(Box::new(writer)),
             streams: RwLock::new(HashMap::new()),
             stream_tasks: SyncMutex::new(HashMap::new()),
+            close_on_fin: false,
             outgoing_rx: Mutex::new(outgoing_rx),
             outgoing_tx,
             is_closed: Arc::new(AtomicBool::new(false)),
@@ -222,7 +244,7 @@ impl AnyTlsSession {
             // This prevents memory leaks from hung tasks holding Arc<Self>
             {
                 let mut tasks = self.stream_tasks.lock();
-                for (stream_id, handle) in tasks.drain() {
+                for (stream_id, (handle, _)) in tasks.drain() {
                     log::trace!("Aborting stream task {}", stream_id);
                     handle.abort();
                 }
@@ -284,7 +306,12 @@ impl AnyTlsSession {
             let mut finished = None;
             let mut frames = 0;
             loop {
-                let (stream_id, data) = item;
+                let (stream_id, data, retired) = item;
+                if retired.is_some_and(|token| token.is_cancelled()) {
+                    // Bytes already handed to TLS must finish, but an abandoned
+                    // response cannot get ahead of the next stream's reply.
+                    break;
+                }
                 if data.is_empty() {
                     Frame::control(Command::Fin, stream_id).encode_into(&mut wire)?;
                     finished = Some(stream_id);
@@ -307,7 +334,9 @@ impl AnyTlsSession {
                 }
                 item = ready;
             }
-            self.write_frame(&mut wire).await?;
+            if !wire.is_empty() {
+                self.write_frame(&mut wire).await?;
+            }
             if let Some(stream_id) = finished {
                 self.streams.write().remove(&stream_id);
             }
@@ -319,6 +348,12 @@ impl AnyTlsSession {
     async fn recv_loop(self: &Arc<Self>) -> io::Result<()> {
         let mut buffer = BytesMut::with_capacity(8192);
         let mut reader = self.reader.lock().await;
+        let mut waits = FuturesUnordered::new();
+        let mut queued: HashMap<u32, (VecDeque<Bytes>, CancellationToken)> = HashMap::new();
+        let mut count = 0usize;
+        // Bound look-ahead across the whole carrier to one outgoing queue.
+        // At capacity apply transport backpressure, never drop live upload data.
+        let limit = self.outgoing_tx.max_capacity();
 
         // Prepend any initial data that was buffered during auth
         if let Some(initial) = self.initial_data.lock().unwrap().take() {
@@ -331,7 +366,35 @@ impl AnyTlsSession {
             }
 
             // Decode and process any frames already in buffer (from initial data)
-            while let Some(frame) = FrameCodec::decode(&mut buffer)? {
+            // Even at the cap, keep reading control frames (especially FIN).
+            // Stop before consuming another PSH when no space remains.
+            while (count < limit || buffer.first() != Some(&(Command::Psh as u8)))
+                && let Some(frame) = FrameCodec::decode(&mut buffer)?
+            {
+                if self.close_on_fin && frame.cmd == Command::Psh && !frame.data.is_empty() {
+                    let id = frame.stream_id;
+                    let Some(tx) = self.streams.read().get(&id).cloned() else {
+                        continue;
+                    };
+                    if let Some((queue, _)) = queued.get_mut(&id) {
+                        queue.push_back(frame.data);
+                        count += 1;
+                    } else if let Err(mpsc::error::TrySendError::Full(data)) =
+                        tx.try_send(frame.data)
+                    {
+                        let retired = CancellationToken::new();
+                        waits.push(reserve_inbox(id, tx, retired.clone()));
+                        queued.insert(id, (VecDeque::from([data]), retired));
+                        count += 1;
+                    }
+                    continue;
+                }
+                if frame.cmd == Command::Fin
+                    && let Some((queue, retired)) = queued.remove(&frame.stream_id)
+                {
+                    retired.cancel();
+                    count -= queue.len();
+                }
                 if let Err(e) = self.handle_frame(frame).await {
                     log::warn!("Error handling frame: {}", e);
                     return Err(e);
@@ -339,7 +402,39 @@ impl AnyTlsSession {
             }
 
             // Read more data from connection
-            let n = reader.read_buf(&mut buffer).await?;
+            let blocked = count == limit && buffer.first() == Some(&(Command::Psh as u8));
+            let n = tokio::select! {
+                biased;
+                Some(ready) = waits.next(), if !waits.is_empty() => {
+                    let Some((id, permit)) = ready else { continue };
+                    let Some((queue, retired)) = queued.get_mut(&id) else { continue };
+                    if let Some(permit) = permit {
+                        let tx = permit.send(queue.pop_front().unwrap());
+                        count -= 1;
+                        if !queue.is_empty() {
+                            waits.push(reserve_inbox(id, tx, retired.clone()));
+                            continue;
+                        }
+                    }
+                    count -= queue.len();
+                    queued.remove(&id);
+                    continue;
+                }
+                read = reader.read_buf(&mut buffer), if !blocked => read?,
+                // A completely full carrier with no inbox progress for a whole
+                // setup timeout must not pin every sibling forever. Retire only
+                // the largest stalled upload, and explicitly notify the peer.
+                _ = async { tokio::time::sleep(STREAM_SETUP_TIMEOUT).await }, if blocked => {
+                    let id = *queued.iter().max_by_key(|(_, (q, _))| q.len()).unwrap().0;
+                    let (queue, retired) = queued.remove(&id).unwrap();
+                    retired.cancel();
+                    count -= queue.len();
+                    let fin = Frame::control(Command::Fin, id);
+                    self.handle_frame(fin.clone()).await?;
+                    self.write_control_frame(&fin).await?;
+                    continue;
+                }
+            };
             if n == 0 {
                 return Ok(());
             }
@@ -441,6 +536,9 @@ impl AnyTlsSession {
                                 Arc::clone(&self.is_closed),
                             );
                             stream.peer = self.peer;
+                            stream.peer_close = self
+                                .close_on_fin
+                                .then(|| Arc::new(CancellationToken::new()));
                             entry.insert(data_tx);
                             Some(stream)
                         }
@@ -448,6 +546,7 @@ impl AnyTlsSession {
                 };
 
                 if let Some(stream) = stream_opt {
+                    let peer_close = stream.peer_close.clone();
                     let session = Arc::clone(self);
                     let handle = crate::network_tasks::spawn(async move {
                         let _permit = permit;
@@ -458,7 +557,7 @@ impl AnyTlsSession {
                         session.streams.write().remove(&stream_id);
                         tasks.remove(&stream_id);
                     });
-                    tasks.insert(stream_id, handle);
+                    tasks.insert(stream_id, (handle, peer_close));
                 }
             }
 
@@ -483,19 +582,20 @@ impl AnyTlsSession {
             }
 
             Command::Fin => {
-                // Stream close - remove from map first, then signal EOF
-                // This matches reference implementation and prevents races where
-                // new data arrives for a closing stream
-                let stream_tx = {
-                    let mut streams = self.streams.write();
-                    streams.remove(&frame.stream_id)
-                };
-
-                // Signal EOF to stream (empty bytes)
-                // Use async send for consistency, though FIN is typically not backpressured
-                if let Some(tx) = stream_tx {
-                    let _ = tx.send(Bytes::new()).await;
+                // A pooled client can start another request immediately. Signal
+                // only this relay; aborting its task could truncate a control
+                // frame written to the shared carrier. Dropping the last sender
+                // lets half-close clients drain pending bytes without waiting for
+                // a slot in a full upload channel just to enqueue EOF.
+                let cancel = self
+                    .stream_tasks
+                    .lock()
+                    .get(&frame.stream_id)
+                    .and_then(|(_, token)| token.clone());
+                if let Some(token) = cancel {
+                    token.cancel();
                 }
+                self.streams.write().remove(&frame.stream_id);
             }
 
             Command::Waste => {
@@ -724,6 +824,7 @@ impl AnyTlsSession {
         destination: NetLocation,
     ) -> io::Result<()> {
         let stream_id = stream.id();
+        let peer_close = stream.peer_close.clone();
 
         let prepared = match crate::tcp::ingress::PreparedTcp::new(
             &self.proxy_provider,
@@ -748,7 +849,15 @@ impl AnyTlsSession {
                     .await?;
             setup_timeout(route.connect(&self.resolver)).await
         };
-        let routed = match setup.await {
+        let routed = match if let Some(token) = &peer_close {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Ok(()),
+                result = setup => result,
+            }
+        } else {
+            setup.await
+        } {
             Ok(result) => result,
             Err(error) => {
                 if !optimistic {
@@ -821,15 +930,23 @@ impl AnyTlsSession {
                 // Keep the original 16 KiB upload chunk. A full downstream
                 // read plus the frame header fits in two records, with no
                 // extra record just for the last seven bytes.
-                let result = copy_bidirectional_with_sizes(
+                let relay = copy_bidirectional_with_sizes(
                     &mut stream,
                     &mut *client_stream,
                     false,
                     false,
                     16 * 1024,
                     WRITE_BATCH_BYTES - FRAME_HEADER_SIZE,
-                )
-                .await;
+                );
+                let result = if let Some(token) = &peer_close {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Ok(()),
+                        result = relay => result,
+                    }
+                } else {
+                    relay.await
+                };
 
                 let cancelled = tokio::select! {
                     biased;
