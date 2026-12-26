@@ -1,0 +1,1035 @@
+//! Selective stream repair and cumulative acknowledgements. Application
+//! datagrams are untracked; cancellation, OPEN and FIN always use a stripe.
+use crate::{
+    fec::{self, Format},
+    invalid,
+    packet::{self, Reports, uv},
+};
+use bytes::{BufMut, Bytes, BytesMut};
+use rand::random;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+    time::{Duration, Instant},
+};
+
+// The v2 receiver tracks at most 2^18 numbers above the sender's watermark.
+const MAX_HISTORY: u64 = 1 << 18;
+const MAX_SETS: usize = 1024;
+const ACK_WAIT: Duration = Duration::from_millis(4);
+// Leave room for the oldest stripe even when later ones fill the window.
+// Its 256 members each cost at most two half-packet repair symbols.
+const HEADROOM: usize = 1 << 20;
+pub(crate) const BLOCK: usize = 12;
+
+#[derive(Default)]
+struct Group {
+    source: BTreeMap<usize, Bytes>,
+    parity: Vec<(u32, Vec<u8>)>,
+    desc: Option<(usize, u64, usize)>,
+    done: bool,
+    bytes: usize,
+}
+impl Group {
+    fn recover(&mut self) -> Vec<Bytes> {
+        let Some((k, _, _)) = self.desc else {
+            return Vec::new();
+        };
+        let missing = k.saturating_sub(self.source.len());
+        if self.done || missing == 0 || 2 * missing > self.parity.len() {
+            return Vec::new();
+        }
+        let mut halves = Vec::with_capacity(k * 2);
+        for i in 0..k {
+            if let Some(p) = self.source.get(&i) {
+                let (a, b) = p.split_at(p.len().div_ceil(2));
+                halves.extend([Some(a), Some(b)]);
+            } else {
+                halves.extend([None, None]);
+            }
+        }
+        let Some(rebuilt) = fec::recover(&halves, &self.parity, Format::Stream) else {
+            return Vec::new();
+        };
+        let mut packets = Vec::with_capacity(missing);
+        for pair in rebuilt.as_chunks::<2>().0 {
+            let mut b = BytesMut::with_capacity(pair[0].1.len() + pair[1].1.len());
+            b.extend_from_slice(&pair[0].1);
+            b.extend_from_slice(&pair[1].1);
+            packets.push(b.freeze());
+        }
+        packets
+    }
+}
+
+pub(crate) struct Receive {
+    next: u64,
+    largest: u64,
+    settled: u64,
+    base: u64,
+    above: BTreeSet<u64>,
+    sets: BTreeMap<u64, Group>,
+    stored: usize,
+    budget: usize,
+    due: Option<Instant>,
+    last_report: Option<Instant>,
+    count: usize,
+    repeats: u8,
+    ack_every: usize,
+    delay: Duration,
+    freq: u64,
+    pub(crate) recovered: u64,
+    receipts: Option<crate::sack::Window>,
+}
+impl Receive {
+    pub fn new(window: usize) -> Self {
+        Self {
+            next: 1,
+            largest: 0,
+            settled: 1,
+            base: 1,
+            above: BTreeSet::new(),
+            sets: BTreeMap::new(),
+            stored: 0,
+            budget: 2 * window + HEADROOM,
+            due: None,
+            last_report: None,
+            count: 0,
+            repeats: 0,
+            ack_every: 8,
+            delay: ACK_WAIT,
+            freq: 0,
+            recovered: 0,
+            receipts: None,
+        }
+    }
+    pub fn enable_selective(&mut self) {
+        self.receipts = Some(crate::sack::Window::new());
+    }
+    pub fn frequency(&mut self, seq: u64, every: u64, micros: u64) {
+        if seq > self.freq {
+            self.freq = seq;
+            self.ack_every = every.clamp(1, 16) as usize;
+            self.delay = Duration::from_micros(micros.min(4000));
+        }
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.due
+    }
+
+    pub fn record_packet(
+        &mut self,
+        pn: u64,
+        below: u64,
+        now: Instant,
+        frames: &[u8],
+    ) -> io::Result<bool> {
+        if pn == 0 || pn >= (1 << 60) || below > pn {
+            return Err(invalid("invalid packet number"));
+        }
+        let watermark = pn - below;
+        if watermark > self.base {
+            self.base = watermark;
+            self.next = self.next.max(self.base);
+            while self
+                .sets
+                .first_key_value()
+                .is_some_and(|(k, _)| *k < watermark)
+            {
+                if let Some((_, s)) = self.sets.pop_first() {
+                    self.stored -= s.bytes;
+                }
+            }
+            while self.above.first().is_some_and(|n| *n < watermark) {
+                self.above.pop_first();
+            }
+            while self.above.remove(&self.next) {
+                self.next += 1;
+            }
+        }
+        if pn.saturating_sub(self.base) >= MAX_HISTORY {
+            return Ok(false);
+        }
+
+        // In the normal case parse only once, in the mux. Under pressure
+        // admit before recording the packet or delivering any of its frames.
+        if (self.stored + 1500 > self.budget - HEADROOM || self.sets.len() >= MAX_SETS - 1)
+            && pn >= self.next
+            && !self.above.contains(&pn)
+        {
+            self.trim();
+            let mut r = packet::Reader(frames);
+            while !r.0.is_empty() {
+                let (first, size) = match packet::Frame::parse(&mut r)? {
+                    packet::Frame::Member(_, back) if back < pn => (pn - back, frames.len() + 20),
+                    packet::Frame::Repair(first, _, _, _, symbol) => (first, symbol.len()),
+                    _ => continue,
+                };
+                if first < self.base || self.sets.get(&first).is_some_and(|s| s.done) {
+                    continue;
+                }
+                let oldest = first <= self.next;
+                let byte_limit = if oldest {
+                    self.budget
+                } else {
+                    self.budget - HEADROOM
+                };
+                let set_limit = if oldest { MAX_SETS } else { MAX_SETS - 1 };
+                if self.stored + size > byte_limit
+                    || (!self.sets.contains_key(&first) && self.sets.len() >= set_limit)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let hole = pn > self.largest + 1;
+        let late = pn <= self.largest;
+        self.largest = self.largest.max(pn);
+        if self.count == 0 {
+            self.due = None;
+        }
+        self.count += 1;
+        // A fresh report supersedes any pending repeat. Two extra chances
+        // for a gap or retransmission, one for an otherwise quiet tail.
+        self.repeats = self.repeats.max(if hole || late { 2 } else { 1 });
+        let due = if hole || late || self.count >= self.ack_every {
+            now
+        } else {
+            now + self.delay
+        };
+        self.due = Some(self.due.map_or(due, |t| t.min(due)));
+        if pn < self.next {
+            return Ok(false);
+        }
+        if pn == self.next {
+            self.next += 1;
+        } else if !self.above.insert(pn) {
+            return Ok(false);
+        }
+        if let Some(s) = &mut self.receipts {
+            s.insert(pn);
+        }
+        while self.above.remove(&self.next) {
+            self.next += 1;
+        }
+        Ok(true)
+    }
+
+    fn trim(&mut self) {
+        // Without repairs the group size is unknown. The first member of
+        // the following stripe bounds it even when their PNs have gaps.
+        let through = self
+            .sets
+            .range(..=self.next)
+            .next_back()
+            .map_or(0, |(&n, _)| n);
+        while self.sets.first_key_value().is_some_and(|(&first, s)| {
+            first < through || s.desc.is_some_and(|(_, span, _)| first + span < self.next)
+        }) {
+            if let Some((_, s)) = self.sets.pop_first() {
+                self.stored -= s.bytes;
+            }
+        }
+    }
+
+    fn group(&mut self, first: u64, extra: usize) -> io::Result<&mut Group> {
+        if self.stored + extra > self.budget
+            || (self.sets.len() >= MAX_SETS && !self.sets.contains_key(&first))
+        {
+            return Err(invalid("receive stripe budget exceeded"));
+        }
+        Ok(self.sets.entry(first).or_default())
+    }
+    pub fn member(
+        &mut self,
+        first: u64,
+        index: usize,
+        packet: Bytes,
+        now: Instant,
+    ) -> io::Result<Vec<Bytes>> {
+        if first < self.base {
+            return Ok(vec![]);
+        }
+        if self
+            .sets
+            .get(&first)
+            .is_some_and(|g| g.done || g.source.contains_key(&index))
+        {
+            return Ok(vec![]);
+        }
+        let size = packet.len();
+        let g = self.group(first, size)?;
+        if g.desc
+            .is_some_and(|(k, _, n)| index >= k || size.div_ceil(2) + 2 > n)
+        {
+            return Err(invalid("bad stripe member"));
+        }
+        g.bytes += size;
+        g.source.insert(index, packet);
+        self.stored += size;
+        self.try_finish(first, now)
+    }
+    pub fn repair(
+        &mut self,
+        first: u64,
+        span: u64,
+        k: usize,
+        seed: u32,
+        symbol: &[u8],
+        now: Instant,
+    ) -> io::Result<Vec<Bytes>> {
+        if first < self.base {
+            return Ok(vec![]);
+        }
+        if self.sets.get(&first).map_or(first < self.next, |g| g.done) {
+            // Coalesce the remaining symbols of a burst. A repair after
+            // silence is a probe from a sender missing the confirmation.
+            if self
+                .last_report
+                .is_none_or(|last| now.saturating_duration_since(last) >= ACK_WAIT)
+            {
+                self.due = Some(now);
+                self.repeats = 2;
+            }
+            return Ok(vec![]);
+        }
+        if self
+            .sets
+            .get(&first)
+            .is_some_and(|g| g.parity.len() >= 2 * k + 8 || g.parity.iter().any(|p| p.0 == seed))
+        {
+            return Ok(vec![]);
+        }
+        let size = symbol.len();
+        let g = self.group(first, size)?;
+        if *g.desc.get_or_insert((k, span, size)) != (k, span, size)
+            || g.source.last_key_value().is_some_and(|(i, _)| *i >= k)
+        {
+            return Err(invalid("inconsistent stripe"));
+        }
+        g.parity.push((seed, symbol.to_vec()));
+        g.bytes += size;
+        self.stored += size;
+        self.try_finish(first, now)
+    }
+    fn try_finish(&mut self, first: u64, now: Instant) -> io::Result<Vec<Bytes>> {
+        let Some(g) = self.sets.get_mut(&first) else {
+            return Ok(vec![]);
+        };
+        let Some((k, span, _)) = g.desc else {
+            return Ok(vec![]);
+        };
+        let rebuilt = g.recover();
+        if g.source.len() + rebuilt.len() == k {
+            for data in &rebuilt {
+                let mut r = packet::Reader(data);
+                let n = r.uv()?;
+                if n < first || n > first + span || data.len() > 1500 {
+                    return Err(invalid("invalid restored member"));
+                }
+            }
+            self.recovered += rebuilt.len() as u64;
+            self.stored -= g.bytes;
+            g.bytes = 0;
+            g.done = true;
+            g.source.clear();
+            g.parity = Vec::new();
+            self.due = Some(now);
+            self.repeats = 2;
+        }
+        Ok(rebuilt)
+    }
+    pub fn report(&mut self, now: Instant) -> Option<Bytes> {
+        if self.due.is_none_or(|d| d > now) {
+            return None;
+        }
+        self.last_report = Some(now);
+        self.due = if self.repeats > 0 {
+            self.repeats -= 1;
+            Some(now + ACK_WAIT)
+        } else {
+            None
+        };
+        // Keep two numbers open for reordering only during a flight. The
+        // idle report must settle even its final gap. Never move backwards.
+        let settled = if self.count == 0 {
+            self.largest + 1
+        } else {
+            self.largest.saturating_sub(2)
+        };
+        // A dropped packet may have carried a new watermark beyond the
+        // largest admitted number. Only report progress we can encode.
+        let next = self.next.min(self.largest + 1);
+        self.settled = self.settled.max(next).max(settled);
+        self.count = 0;
+        self.trim();
+        if let Some(s) = &self.receipts {
+            return Some(s.report(self.largest, next, self.settled));
+        }
+        let mut stripes = Vec::with_capacity(self.sets.len().min(packet::MAX_STRIPES));
+        let mut more = false;
+        for (&first, s) in &self.sets {
+            if s.desc.is_some_and(|(_, span, _)| first + span < self.next) {
+                continue;
+            }
+            if stripes.len() == packet::MAX_STRIPES {
+                more = true;
+                break;
+            }
+            stripes.push((
+                first,
+                if s.done {
+                    None
+                } else {
+                    Some((s.source.len(), s.parity.len()))
+                },
+            ));
+        }
+        Some(
+            Reports {
+                largest: self.largest,
+                next,
+                settled: self.settled,
+                stripes,
+                more,
+            }
+            .encode(),
+        )
+    }
+}
+
+struct Sent {
+    data: Vec<Bytes>,
+    bytes: usize,
+    at: Instant,
+    due: Instant,
+    attempts: u8,
+    // Last newly numbered symbol in flight. Replaying originals does not
+    // advance their numbers, so an old TALLY cannot trigger a second replay.
+    flight: Option<u64>,
+    held: (usize, usize),
+    // Private selective mode only. Native stripes contain at most BLOCK sources.
+    missing: u32,
+}
+impl Sent {
+    fn symbols(&self) -> Vec<&[u8]> {
+        let mut src = Vec::with_capacity(2 * self.data.len());
+        for m in &self.data {
+            let (a, b) = m.split_at(m.len().div_ceil(2));
+            src.extend([a, b]);
+        }
+        src
+    }
+}
+
+pub(crate) struct Transmit {
+    pn: u64,
+    sent: BTreeMap<u64, Sent>,
+    bytes: usize,
+    window: usize,
+    previous: (u64, u64, u64),
+    ping: Option<(u64, Instant)>,
+    rtt: Duration,
+    fec: bool,
+    min_repairs: usize,
+    loss: f64,
+    pub out: VecDeque<(Bytes, Option<Instant>)>,
+    pub repairs: u64,
+    pub retries: u64,
+    next_retry: Option<Instant>,
+    selective: bool,
+}
+impl Transmit {
+    pub fn new(window: usize, fec: bool, min_repairs: usize) -> Self {
+        Self {
+            pn: 0,
+            sent: BTreeMap::new(),
+            bytes: 0,
+            window,
+            previous: (0, 0, 0),
+            ping: None,
+            rtt: Duration::from_millis(250),
+            fec,
+            min_repairs,
+            loss: 0.,
+            out: VecDeque::new(),
+            repairs: 0,
+            retries: 0,
+            next_retry: None,
+            selective: false,
+        }
+    }
+    pub fn enable_selective(&mut self) {
+        self.selective = true;
+    }
+    pub fn pressure(&self) -> bool {
+        self.bytes >= self.window
+            || self.sent.len() >= MAX_SETS / 2
+            || (self.selective
+                && self
+                    .sent
+                    .first_key_value()
+                    .is_some_and(|(&n, _)| self.pn - n >= crate::sack::FLIGHT))
+    }
+    pub fn loss(&mut self, fraction: f64) {
+        self.loss = 0.8 * self.loss + 0.2 * fraction.clamp(0., 0.4);
+    }
+    fn head(&mut self) -> BytesMut {
+        self.pn += 1;
+        let mut pkt = BytesMut::with_capacity(1452);
+        uv(&mut pkt, self.pn);
+        uv(
+            &mut pkt,
+            self.pn - self.sent.first_key_value().map_or(self.pn, |(&n, _)| n),
+        );
+        pkt
+    }
+    pub fn disposable(&mut self, payload: &[u8], expires: Option<Instant>) {
+        let mut out = self.head();
+        out.extend_from_slice(payload);
+        self.out.push_back((out.freeze(), expires));
+    }
+    fn append_parity(&mut self, first: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let Some(s) = self.sent.get(&first) else {
+            return;
+        };
+        let k = s.data.len();
+        let src = s.symbols();
+        let mut coded = Vec::with_capacity(count);
+        for _ in 0..count {
+            let seed = random::<u32>();
+            coded.push((seed, fec::repair(&src, seed, Format::Stream)));
+        }
+        for (seed, symbol) in coded {
+            let mut out = self.head();
+            out.put_u8(packet::REPAIR);
+            uv(&mut out, first);
+            uv(&mut out, (k - 1) as u64);
+            uv(&mut out, k as u64);
+            out.put_u32(seed);
+            uv(&mut out, symbol.len() as u64);
+            out.extend_from_slice(&symbol);
+            self.out.push_back((out.freeze(), None));
+            self.repairs += 1;
+        }
+        self.sent.get_mut(&first).expect("active stripe").flight = Some(self.pn);
+    }
+    pub fn stripe(&mut self, payloads: &[Bytes], now: Instant) {
+        if payloads.is_empty() {
+            return;
+        }
+        let first = self.pn + 1;
+        let k = payloads.len();
+        let rto = self.rto();
+        self.sent.insert(
+            first,
+            Sent {
+                data: Vec::with_capacity(k),
+                bytes: 0,
+                at: now,
+                due: now + rto,
+                attempts: 0,
+                flight: Some(first + k as u64 - 1),
+                held: (0, 0),
+                missing: if self.selective {
+                    const _: () = assert!(BLOCK < 32);
+                    debug_assert!(k <= BLOCK);
+                    (1u32 << k) - 1
+                } else {
+                    0
+                },
+            },
+        );
+        self.next_retry = Some(self.next_retry.map_or(now + rto, |t| t.min(now + rto)));
+        for (i, payload) in payloads.iter().enumerate() {
+            let mut out = self.head();
+            out.extend_from_slice(payload);
+            out.put_u8(packet::MEMBER);
+            uv(&mut out, i as u64);
+            uv(&mut out, i as u64);
+            let bytes = out.freeze();
+            self.bytes += bytes.len();
+            let sent = self.sent.get_mut(&first).expect("active stripe");
+            sent.bytes += bytes.len();
+            sent.data.push(bytes.clone());
+            self.out.push_back((bytes, None));
+        }
+        if self.fec {
+            // A v2 stream packet consumes two repair symbols. Keep short
+            // control tails cheap by sending one extra original instead.
+            if k == 1 {
+                if self.min_repairs > 0 || self.loss > 0.01 {
+                    self.out
+                        .push_back((self.sent[&first].data[0].clone(), None));
+                    self.repairs += 1;
+                }
+            } else {
+                // Include one standard deviation above the mean number of
+                // lost sources, plus the expected loss of the repairs. Two
+                // independent symbols are needed per missing packet.
+                let mean = k as f64 * self.loss;
+                let tail = mean + (mean * (1. - self.loss)).sqrt();
+                let redundancy = 2 * (tail / (1. - self.loss)).ceil() as usize;
+                self.append_parity(first, self.min_repairs.max(redundancy).min(k + 2));
+            }
+        }
+    }
+    pub fn rtt(&self) -> Duration {
+        self.rtt
+    }
+    pub fn oldest(&self) -> Option<Instant> {
+        self.sent.first_key_value().map(|(_, s)| s.at)
+    }
+    fn rto(&self) -> Duration {
+        (self.rtt * 2 + Duration::from_millis(15))
+            .clamp(Duration::from_millis(100), Duration::from_secs(3))
+    }
+    pub fn selective_ack(&mut self, t: &crate::sack::Report<'_>, now: Instant) -> io::Result<()> {
+        if t.largest > self.pn {
+            return Err(invalid("selective acknowledgement beyond sent data"));
+        }
+        if t.largest < self.previous.0 || t.next < self.previous.1 {
+            return Ok(());
+        }
+        let mut sample = None;
+        let mut next_retry: Option<Instant> = None;
+        // Give reordered parity time to arrive before repairing a real hole.
+        // This keeps a short RTT from turning ordinary jitter into a replay.
+        let slack = (self.rtt / 12).clamp(Duration::from_millis(6), Duration::from_millis(24));
+        self.sent.retain(|&first, g| {
+            if first <= t.largest {
+                if first + g.data.len() as u64 <= t.next {
+                    g.missing = 0;
+                } else {
+                    let mut bits = g.missing;
+                    while bits != 0 {
+                        let i = bits.trailing_zeros();
+                        if t.received(first + u64::from(i)) {
+                            g.missing &= !(1 << i);
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+                if g.missing == 0 {
+                    self.bytes -= g.bytes;
+                    if g.attempts == 0 {
+                        sample = Some(now.saturating_duration_since(g.at));
+                    }
+                    return false;
+                }
+                if g.flight.is_some_and(|n| n < t.settled) {
+                    g.due = g.due.min(now + slack);
+                }
+            }
+            next_retry = Some(next_retry.map_or(g.due, |d| d.min(g.due)));
+            true
+        });
+        if let Some(d) = sample.filter(|_| t.largest > self.previous.0) {
+            self.rtt =
+                (self.rtt * 7 + d.clamp(Duration::from_millis(1), Duration::from_secs(3))) / 8;
+        }
+        self.next_retry = next_retry;
+        self.previous = (t.largest, t.next, t.settled);
+        Ok(())
+    }
+    pub fn ack(&mut self, t: &Reports, now: Instant) -> io::Result<()> {
+        if t.largest > self.pn {
+            return Err(invalid("acknowledgement beyond sent data"));
+        }
+        if t.largest < self.previous.0 || t.next < self.previous.1 || t.settled < self.previous.2 {
+            return Ok(());
+        }
+        let end = t.stripes.last().map_or(0, |x| x.0);
+        let mut sample = None;
+        let defer = self.rtt / 3;
+        let mut next_retry: Option<Instant> = None;
+        self.sent.retain(|&first, g| {
+            let last = first + g.data.len() as u64 - 1;
+            if first > t.largest {
+                next_retry = Some(next_retry.map_or(g.due, |t| t.min(g.due)));
+                return true;
+            }
+            let named = t
+                .stripes
+                .binary_search_by_key(&first, |x| x.0)
+                .ok()
+                .map(|i| t.stripes[i].1);
+            let full = last < t.next
+                || matches!(named, Some(None))
+                || matches!(named,Some(Some((n,_))) if n>=g.data.len());
+            if full {
+                self.bytes = self.bytes.saturating_sub(g.bytes);
+                if g.attempts == 0 {
+                    sample = Some(now.saturating_duration_since(g.at));
+                }
+                false
+            } else {
+                if !t.more || first <= end {
+                    let (members, repairs) = named.flatten().unwrap_or_default();
+                    let prefix = t.next.saturating_sub(first) as usize;
+                    g.held = (g.held.0.max(members).max(prefix), g.held.1.max(repairs));
+                    if g.flight.is_some_and(|n| n < t.settled) {
+                        g.due = g.due.min(now + defer.min(Duration::from_millis(35)));
+                    }
+                }
+                next_retry = Some(next_retry.map_or(g.due, |t| t.min(g.due)));
+                true
+            }
+        });
+        if let Some(d) = sample.filter(|_| t.largest > self.previous.0) {
+            self.rtt =
+                (self.rtt * 7 + d.clamp(Duration::from_millis(1), Duration::from_secs(3))) / 8;
+        }
+        self.next_retry = next_retry;
+        self.previous = (t.largest, t.next, t.settled);
+        // A truncated TALLY may spend all its slots on acknowledged
+        // stripes. Carry the new watermark even when no data follows.
+        if t.more
+            && self.out.is_empty()
+            && let (Some((named, _)), Some((oldest, _))) =
+                (t.stripes.first(), self.sent.first_key_value())
+            && named < oldest
+            && self
+                .ping
+                .is_none_or(|(pn, due)| pn <= t.largest || now >= due)
+        {
+            self.disposable(&[packet::PING], None);
+            self.ping = Some((self.pn, now + self.rtt));
+        }
+        Ok(())
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.next_retry
+    }
+    pub fn retry(&mut self, now: Instant) -> io::Result<()> {
+        if self.next_retry.is_none_or(|t| t > now) {
+            return Ok(());
+        }
+        // Release the event loop between large retry batches. A peer that
+        // disappears must not retain queued payloads indefinitely.
+        let due: Vec<_> = self
+            .sent
+            .iter()
+            .filter(|(_, g)| g.due <= now)
+            .map(|(&s, _)| s)
+            .take(4)
+            .collect();
+        let rto = self.rto();
+        for first in due {
+            let Some(g) = self.sent.get_mut(&first) else {
+                continue;
+            };
+            if g.attempts >= 9 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Tsubasa stream not acknowledged",
+                ));
+            }
+            if self.selective {
+                g.attempts += 1;
+                g.flight = None;
+                // Reuse inner packet numbers only. Every emission still gets
+                // a fresh authenticated outer packet. Wait at least an RTT
+                // for the receipt and back off on sustained silence.
+                let shift = g.attempts.saturating_sub(3).min(3);
+                g.due = now
+                    + ((self.rtt + self.rtt / 2 + Duration::from_millis(24))
+                        .max(Duration::from_millis(90))
+                        * (1u32 << shift))
+                        .min(Duration::from_secs(4));
+                let mut bits = g.missing;
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    self.out.push_back((g.data[i].clone(), None));
+                    self.retries += 1;
+                    bits &= bits - 1;
+                }
+                continue;
+            }
+            g.attempts += 1;
+            g.due = now + (rto * (1u32 << g.attempts.min(3))).min(Duration::from_secs(4));
+            let (held, parity) = g.held;
+            let missing = g.data.len().saturating_sub(held);
+            // A packet needs two symbols. Allow for loss during the retry
+            // and at least one spare equation in case of rank deficiency.
+            let need = (2 * missing).saturating_sub(parity);
+            let count = ((need as f64 / (1. - self.loss)).ceil() as usize).max(need + 1);
+            if self.fec && g.data.len() > 1 && g.attempts % 2 == 1 && count < 2 * g.data.len() {
+                self.append_parity(first, count);
+            } else {
+                g.flight = None;
+                // next identifies the first gap in a contiguous local
+                // stripe. With only one missing, its position is exact.
+                let next = self.previous.1;
+                let start = next.saturating_sub(first).min(g.data.len() as u64) as usize;
+                let mut retry = &g.data[start..];
+                if next >= first && missing == 1 {
+                    retry = &retry[..1];
+                }
+                self.retries += retry.len() as u64;
+                self.out.extend(retry.iter().cloned().map(|p| (p, None)));
+            }
+        }
+        self.next_retry = self.sent.values().map(|s| s.due).min();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selective_receipts_replay_only_two_holes_across_more_than_32_stripes() {
+        let mut tx = Transmit::new(2 << 20, false, 0);
+        tx.enable_selective();
+        let mut rx = Receive::new(2 << 20);
+        rx.enable_selective();
+        let now = Instant::now();
+        let group = vec![Bytes::from_static(&[packet::PING]); BLOCK];
+        for _ in 0..48 {
+            tx.stripe(&group, now);
+        }
+        let holes = [3, 41 * BLOCK as u64 + 2];
+        let mut missed = Vec::new();
+        while let Some((p, _)) = tx.out.pop_front() {
+            let mut r = packet::Reader(&p);
+            let pn = r.uv().unwrap();
+            let below = r.uv().unwrap();
+            if holes.contains(&pn) {
+                missed.push(p);
+                continue;
+            }
+            assert!(rx.record_packet(pn, below, now, r.0).unwrap());
+        }
+        let at = now + Duration::from_millis(180);
+        let b = rx.report(at).unwrap();
+        assert!(b.len() < 128);
+        let mut outer = packet::Reader(&b[1..]);
+        let mut r = packet::Reader(outer.sized().unwrap());
+        assert_eq!(r.byte().unwrap(), crate::sack::FRAME);
+        tx.selective_ack(&crate::sack::Report::parse(&mut r).unwrap(), at)
+            .unwrap();
+        assert_eq!(tx.sent.len(), 2);
+        tx.retry(at + Duration::from_millis(40)).unwrap();
+        assert_eq!(
+            tx.out.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            missed
+        );
+    }
+
+    #[test]
+    fn excess_symbols_coalesce_but_a_late_probe_gets_an_immediate_ack() {
+        let now = Instant::now();
+        let mut rx = Receive::new(1 << 20);
+        rx.record_packet(1, 0, now, &[]).unwrap();
+        rx.member(1, 0, Bytes::from_static(b"x"), now).unwrap();
+        rx.record_packet(2, 1, now, &[]).unwrap();
+        rx.repair(1, 0, 1, 200, &[0, 0, 0], now).unwrap();
+        assert!(rx.report(now).is_some());
+        rx.record_packet(3, 2, now, &[]).unwrap();
+        rx.repair(1, 0, 1, 300, &[0, 0, 0], now).unwrap();
+        assert!(rx.report(now).is_none());
+        assert!(rx.report(now + ACK_WAIT).is_some());
+        let later = now + Duration::from_secs(1);
+        rx.record_packet(4, 3, later, &[]).unwrap();
+        rx.repair(1, 0, 1, 400, &[0, 0, 0], later).unwrap();
+        assert!(rx.report(later).is_some());
+        assert!(rx.sets.is_empty());
+    }
+
+    #[test]
+    fn budget_drops_later_data_before_ack_and_reserves_space_for_the_gap() {
+        let now = Instant::now();
+        let mut rx = Receive::new(50);
+        assert!(
+            rx.record_packet(2, 1, now, &[packet::MEMBER, 1, 1])
+                .unwrap()
+        );
+        rx.member(1, 1, Bytes::from(vec![0; 100]), now).unwrap();
+        assert!(
+            !rx.record_packet(3, 2, now, &[packet::MEMBER, 0, 0])
+                .unwrap()
+        );
+        assert_eq!((rx.largest, rx.next, rx.stored), (2, 1, 100));
+        assert!(
+            rx.record_packet(1, 0, now, &[packet::MEMBER, 0, 0])
+                .unwrap()
+        );
+        rx.member(1, 0, Bytes::from(vec![0; 100]), now).unwrap();
+        assert_eq!((rx.largest, rx.next, rx.stored), (2, 3, 200));
+        assert!(
+            rx.record_packet(3, 0, now, &[packet::MEMBER, 0, 0])
+                .unwrap()
+        );
+        assert_eq!((rx.next, rx.stored), (4, 0));
+    }
+
+    #[test]
+    fn full_size_stripe_recovers_more_than_twenty_lost_packets() {
+        let now = Instant::now();
+        let mut rx = Receive::new(1 << 20);
+        let mut tx = Transmit::new(1 << 20, false, 0);
+        tx.stripe(&vec![Bytes::from_static(b"payload"); packet::MAX_K], now);
+        let stripe = &tx.sent[&1];
+        let src = stripe.symbols();
+        let lost = 26;
+        for (index, packet) in stripe.data.iter().enumerate().skip(lost) {
+            let pn = index as u64 + 1;
+            rx.record_packet(pn, pn - 1, now, &[]).unwrap();
+            rx.member(1, index, packet.clone(), now).unwrap();
+        }
+        let mut rebuilt = Vec::new();
+        for i in 0..2 * lost + 2 {
+            let seed = (i + 1) as u32 * 12347;
+            let coded = fec::repair(&src, seed, Format::Stream);
+            let pn = (packet::MAX_K + i + 1) as u64;
+            rx.record_packet(pn, pn - 1, now, &[]).unwrap();
+            rebuilt = rx
+                .repair(
+                    1,
+                    (packet::MAX_K - 1) as u64,
+                    packet::MAX_K,
+                    seed,
+                    &coded,
+                    now,
+                )
+                .unwrap();
+            if !rebuilt.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(rebuilt, stripe.data[..lost]);
+        assert_eq!(rx.stored, 0);
+        assert_eq!(rx.recovered, lost as u64);
+    }
+
+    #[test]
+    fn cumulative_ack_retires_uncoded_stripes_even_with_old_watermark() {
+        let now = Instant::now();
+        let mut rx = Receive::new(1 << 20);
+        for n in 1..=80 {
+            assert!(rx.record_packet(n, n - 1, now, &[]).unwrap());
+            rx.member(n, 0, Bytes::from_static(b"x"), now).unwrap();
+        }
+        // A missing packet followed by a partial group and a quiet sender.
+        assert!(rx.record_packet(82, 81, now, &[]).unwrap());
+        rx.member(81, 1, Bytes::from_static(b"x"), now).unwrap();
+        let wire = rx.report(now).unwrap();
+        let mut r = packet::Reader(&wire[1..]);
+        let mut body = packet::Reader(&r.sized().unwrap()[1..]);
+        let t = Reports::parse(&mut body).unwrap();
+        assert_eq!(t.next, 81);
+        assert_eq!(t.stripes, vec![(81, Some((1, 0)))]);
+        assert!(!t.more);
+        assert_eq!(rx.stored, 1);
+        rx.repair(1, 0, 1, 400, &[1, 2, 3], now).unwrap();
+        assert_eq!(rx.stored, 1);
+    }
+
+    #[test]
+    fn idle_ack_settles_tail_and_repeats_only_a_bounded_number_of_times() {
+        let now = Instant::now();
+        let mut rx = Receive::new(1 << 20);
+        rx.record_packet(2, 1, now, &[]).unwrap();
+        rx.report(now).unwrap(); // lost
+        let wire = rx.report(now + Duration::from_millis(20)).unwrap();
+        let mut r = packet::Reader(&wire[1..]);
+        let mut body = packet::Reader(&r.sized().unwrap()[1..]);
+        let t = Reports::parse(&mut body).unwrap();
+        assert_eq!((t.next, t.largest, t.settled), (1, 2, 3));
+        for i in 1..=3 {
+            rx.report(now + Duration::from_secs(i));
+        }
+        assert!(rx.deadline().is_none());
+        let later = now + Duration::from_secs(4);
+        assert!(!rx.record_packet(2, 1, later, &[]).unwrap());
+        assert_eq!(rx.deadline(), Some(later));
+    }
+
+    #[test]
+    fn truncated_report_needs_fresh_watermark_without_spurious_fast_retry() {
+        let now = Instant::now();
+        let mut tx = Transmit::new(1 << 20, false, 0);
+        for _ in 0..=packet::MAX_STRIPES {
+            tx.stripe(&[Bytes::from_static(b"x")], now);
+        }
+        tx.out.clear();
+        let initial = tx.deadline();
+        let end = tx.pn;
+        tx.ack(
+            &Reports {
+                largest: end,
+                settled: end + 1,
+                next: 1,
+                stripes: (1..end).map(|i| (i, None)).collect(),
+                more: true,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(tx.deadline(), initial);
+        assert_eq!(tx.sent.len(), 1);
+        let (ping, _) = tx.out.pop_front().unwrap();
+        let mut r = packet::Reader(&ping);
+        assert_eq!(r.uv().unwrap(), end + 1);
+        assert_eq!(r.uv().unwrap(), 1);
+        assert_eq!(r.byte().unwrap(), packet::PING);
+    }
+
+    #[test]
+    fn uncoded_single_gap_replays_only_the_missing_member() {
+        let now = Instant::now();
+        let mut tx = Transmit::new(1 << 20, false, 0);
+        tx.stripe(&vec![Bytes::from_static(b"x"); BLOCK], now);
+        let missing = tx.out[4].clone();
+        tx.out.clear();
+        tx.ack(
+            &Reports {
+                largest: tx.pn,
+                settled: tx.pn + 1,
+                next: 5,
+                stripes: vec![(1, Some((BLOCK - 1, 0)))],
+                more: false,
+            },
+            now,
+        )
+        .unwrap();
+        tx.retry(tx.deadline().unwrap()).unwrap();
+        assert_eq!(tx.out.len(), 1);
+        assert_eq!(tx.out[0], missing);
+        assert_eq!(tx.retries, 1);
+    }
+
+    #[test]
+    fn retry_uses_reported_symbol_deficit_without_waiting_a_second_rto() {
+        let now = Instant::now();
+        let mut tx = Transmit::new(1 << 20, true, 2);
+        tx.stripe(&vec![Bytes::from_static(b"x"); BLOCK], now);
+        tx.out.clear();
+        tx.ack(
+            &Reports {
+                largest: tx.pn,
+                settled: tx.pn + 1,
+                next: 1,
+                stripes: vec![(1, Some((BLOCK - 4, 1)))],
+                more: false,
+            },
+            now,
+        )
+        .unwrap();
+        tx.retry(tx.deadline().unwrap()).unwrap();
+        // Four missing packets require eight independent halves, one held.
+        assert!(tx.out.len() >= 7);
+        assert!(tx.out.len() < BLOCK);
+        for (b, _) in &tx.out {
+            let mut r = packet::Reader(b);
+            r.uv().unwrap();
+            r.uv().unwrap();
+            assert_eq!(r.byte().unwrap(), packet::REPAIR);
+        }
+    }
+}

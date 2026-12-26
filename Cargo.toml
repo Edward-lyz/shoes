@@ -15,7 +15,7 @@ keywords = ["proxy", "proxy-server", "shadowsocks", "v2ray", "vmess"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
-members = ["tests/support"]
+members = ["tests/support", "crates/shoes-tsubasa"]
 resolver = "3"
 
 [patch.crates-io]
@@ -48,6 +48,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+tsubasa = ["dep:shoes-tsubasa"]
 ffi = []  # Enable FFI module for non-Android builds
 integration-tests = []
 optional-peer-tests = ["integration-tests"]
@@ -121,6 +122,7 @@ path = "tests/stress.rs"
 required-features = ["stress-tests"]
 
 [dependencies]
+shoes-tsubasa = { path = "crates/shoes-tsubasa", optional = true }
 aho-corasick = "1"
 anyhow = "1"
 async-trait = "*"

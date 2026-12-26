@@ -305,6 +305,10 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
             .transpose()
             .map_err(|e| Error::custom(format!("invalid transport: {e}")))?
             .unwrap_or_else(|| {
+                #[cfg(feature = "tsubasa")]
+                if matches!(protocol, ServerProxyConfig::Tsubasa(_)) {
+                    return Transport::Udp;
+                }
                 if is_wireguard {
                     Transport::Udp
                 } else {
@@ -773,6 +777,8 @@ impl WebsocketPingType {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ServerProxyConfig {
+    #[cfg(feature = "tsubasa")]
+    Tsubasa(Box<crate::tsubasa::Config>),
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ServerProxyConfig>),
     Wireguard(Box<super::wireguard::WireguardServerConfig>),
@@ -988,6 +994,8 @@ impl std::fmt::Display for ServerProxyConfig {
             Self::Xhttp(..) => write!(f, "XHTTP"),
             Self::PortForward { .. } => write!(f, "Portforward"),
             Self::Hysteria2 { .. } => write!(f, "Hysteria2"),
+            #[cfg(feature = "tsubasa")]
+            Self::Tsubasa(_) => write!(f, "Tsubasa"),
             Self::TuicV5 { .. } => write!(f, "TuicV5"),
             Self::Mixed { .. } => write!(f, "Mixed (HTTP+SOCKS5)"),
             Self::Anytls { .. } => write!(f, "AnyTLS"),
@@ -999,6 +1007,8 @@ impl std::fmt::Display for ServerProxyConfig {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ResolvedServerProxyConfig {
+    #[cfg(feature = "tsubasa")]
+    Tsubasa(Box<crate::tsubasa::Config>),
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedServerProxyConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardServerConfig>),
@@ -1146,6 +1156,8 @@ impl std::fmt::Display for ResolvedServerProxyConfig {
             Self::Xhttp(..) => write!(f, "XHTTP"),
             Self::PortForward { .. } => write!(f, "Portforward"),
             Self::Hysteria2 { .. } => write!(f, "Hysteria2"),
+            #[cfg(feature = "tsubasa")]
+            Self::Tsubasa(_) => write!(f, "Tsubasa"),
             Self::TuicV5 { .. } => write!(f, "TuicV5"),
             Self::Mixed { .. } => write!(f, "Mixed (HTTP+SOCKS5)"),
             Self::Anytls { .. } => write!(f, "AnyTLS"),

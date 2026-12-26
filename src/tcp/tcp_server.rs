@@ -650,6 +650,15 @@ async fn start_tcp_or_quic_servers(
     let join_handles = match config.transport {
         Transport::Tcp => start_tcp_servers(config, resolver, listeners).await?,
         Transport::Quic => start_quic_servers(config, resolver).await?,
+        #[cfg(feature = "tsubasa")]
+        Transport::Udp
+            if matches!(
+                config.protocol,
+                crate::config::ResolvedServerProxyConfig::Tsubasa(_)
+            ) =>
+        {
+            crate::tsubasa::start(config, resolver).await?
+        }
         Transport::Udp => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,

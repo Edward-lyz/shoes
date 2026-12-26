@@ -1292,7 +1292,15 @@ fn resolve_server_config(
     {
         return Err(super::types::xhttp::invalid("QUIC XHTTP ALPN must be h3"));
     }
-    if server_config.transport == Transport::Udp {
+    #[cfg(feature = "tsubasa")]
+    let tsubasa = matches!(server_config.protocol, ServerProxyConfig::Tsubasa(_));
+    #[cfg(feature = "tsubasa")]
+    if tsubasa {
+        crate::tsubasa::listen_address(&server_config.bind_location)?;
+    }
+    #[cfg(not(feature = "tsubasa"))]
+    let tsubasa = false;
+    if server_config.transport == Transport::Udp && !tsubasa {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "UDP listener transport is not supported",
@@ -1416,7 +1424,9 @@ fn resolve_server_config(
         rule_groups,
         named_pems,
         global_limits,
-        if server_config.transport == Transport::Quic {
+        if server_config.transport == Transport::Udp {
+            ServerProtocolContext::Datagram
+        } else if server_config.transport == Transport::Quic {
             ServerProtocolContext::Quic
         } else {
             ServerProtocolContext::Stream
@@ -1980,6 +1990,7 @@ enum ServerProtocolContext {
     Stream,
     Tls,
     Quic,
+    Datagram,
 }
 
 pub(crate) fn validate_server_vision(
@@ -2101,6 +2112,22 @@ fn validate_server_proxy_scalars(
 ) -> std::io::Result<()> {
     validate_server_auth(server_proxy_config)?;
     match server_proxy_config {
+        #[cfg(feature = "tsubasa")]
+        ServerProxyConfig::Tsubasa(config) => {
+            if config.receive_interface.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Tsubasa receive-interface is a client option",
+                ));
+            }
+            if context != ServerProtocolContext::Datagram {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Tsubasa requires a top-level datagram listener",
+                ));
+            }
+            config.validate()?;
+        }
         ServerProxyConfig::SudokuMask(config) => {
             config.prepare()?;
         }
@@ -2532,6 +2559,8 @@ fn resolve_server_proxy_config(
         ServerProxyConfig::PortForward { targets } => {
             ResolvedServerProxyConfig::PortForward { targets }
         }
+        #[cfg(feature = "tsubasa")]
+        ServerProxyConfig::Tsubasa(config) => ResolvedServerProxyConfig::Tsubasa(config),
         ServerProxyConfig::Hysteria2 {
             password,
             udp_enabled,

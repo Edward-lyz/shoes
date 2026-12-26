@@ -100,6 +100,8 @@ mod thread_util;
 mod tls_client_handler;
 mod tls_server_handler;
 mod trojan_handler;
+#[cfg(feature = "tsubasa")]
+mod tsubasa;
 mod tuic_server;
 mod udp_fragments;
 mod uot;

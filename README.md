@@ -8,6 +8,9 @@ and adaptive per-peer pacing. Existing configurations keep their OS defaults.
 The [HY2 listener](docs/src/content/docs/protocols/hysteria2.md) also supports
 Salamander and optional Quinn BBR. Both transports can share one configuration.
 
+The opt-in [native Tsubasa v2 stream listener](crates/shoes-tsubasa/README.md)
+supports UDP and Linux IPv4 FakeTCP, including selective repair with Meow.
+
 Documentation: [shoes-rs.github.io](https://shoes-rs.github.io/) for installation,
 configuration, protocol reference, CLI usage, and complete examples. Available
 in [English](https://shoes-rs.github.io/) and

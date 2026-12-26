@@ -119,6 +119,8 @@ impl Inline for ResolvedServerProxyConfig {
     type Source = ServerProxyConfig;
     fn inline(source: Self::Source) -> Self {
         match source {
+            #[cfg(feature = "tsubasa")]
+            ServerProxyConfig::Tsubasa(config) => Self::Tsubasa(config),
             ServerProxyConfig::SudokuMask(config) => {
                 Self::SudokuMask(crate::sudoku_mask::SudokuMaskConfig {
                     password: config.password,

@@ -1,0 +1,32 @@
+[package]
+name = "shoes-tsubasa"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Native asynchronous Tsubasa v2 transport for Shoes and Meow"
+
+[dependencies]
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+parking_lot = "0.12"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+rand = "0.8"
+tracing = "0.1"
+ml-kem = { version = "0.3", features = ["zeroize","getrandom"] }
+x25519-dalek = { version = "3", features = ["static_secrets","zeroize"] }
+argon2 = "0.5"
+# Runtime ARMv8 AES and PMULL detection is available without target-specific
+# rustflags in this generation. Keep the same v2 AES-256-GCM wire format.
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes","zeroize"] }
+hkdf = "0.12"
+aes = "0.9.3"
+ctr = { version = "0.10.1", features = ["zeroize"] }
+sha2 = "0.10"
+zeroize = {version="1",features=["serde"]}
+reed-solomon-erasure = { version = "6", default-features = false, features = ["std"] }
+socket2 = { version = "0.6.5", features = ["all"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+etherparse = "0.21"
