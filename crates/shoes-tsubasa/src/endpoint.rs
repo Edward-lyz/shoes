@@ -252,6 +252,9 @@ where
             tokio::pin!(a, b);
             let (first, second) = loop {
                 tokio::select! {
+                    // Poll both handshakes before the timer. A ready socket
+                    // must not be replaced on the renewal deadline.
+                    biased;
                     result=&mut a=>break (result,b),
                     result=&mut b=>break (result,a),
                     // Three normal 250 ms flights plus two margins. Keep
@@ -276,7 +279,7 @@ where
                 second.await?
             }
         };
-        // A completed path with >30% gaps can cost seconds on the first
+        // A completed path with >=30% gaps can cost seconds on the first
         // object. If the two original sockets leave only a poor candidate,
         // spend the unused replacement once. Reserve one second of Meow's
         // five-second admission deadline for opening the actual stream.
