@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -110,7 +110,7 @@ impl Snapshot {
             f.sync_all()?;
             fs::rename(&tmp, dir.join(FILE))?;
             #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
+            fs::File::open(dir)?.sync_all()?;
             Ok(())
         })();
         if result.is_err() {
