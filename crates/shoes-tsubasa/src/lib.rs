@@ -7,6 +7,7 @@ use tokio_util::task::AbortOnDropHandle;
 mod endpoint;
 mod exchange;
 mod fec;
+mod history;
 mod link;
 mod mux;
 mod pacing;
@@ -14,13 +15,14 @@ mod packet;
 mod sack;
 mod session;
 mod settings;
+mod survey;
 pub use settings::Settings;
 #[cfg(target_os = "linux")]
 mod fake;
 mod stream;
 mod stripes;
 mod wire;
-pub use endpoint::{connect, connect_udp, listen};
+pub use endpoint::{connect, connect_udp, connect_udp_with, listen};
 pub use session::{Key, Prefix, derive_psk};
 pub use stream::{MAX_DATAGRAM, Stream};
 pub use wire::Carrier;
@@ -51,9 +53,20 @@ pub struct Config {
     pub max_sessions: usize,
     pub max_rate: u64,
     pub adaptive_rate: bool,
+    /// Zero disables periodic idle capacity checks. Traffic feedback
+    /// remains available independently of this negotiated extension.
+    pub probe_interval: Duration,
+    /// Number of independent candidate sockets for each new client session.
+    pub handshake_paths: u8,
+    /// Includes the original. Applies to both directions independently.
+    pub udp_copies: u8,
+    pub udp_copy_max: usize,
     pub keepalive: Duration,
     pub udp: bool,
     pub fec: bool,
+    /// Offer R1 whole-packet repairs to other selective-ACK peers. A v2
+    /// peer that does not echo the offer always receives v2 symbols.
+    pub packet_fec: bool,
     pub selective_ack: bool,
     pub fec_min: usize,
 }
@@ -75,9 +88,14 @@ impl Config {
             max_sessions: 32,
             max_rate: 100_000_000,
             adaptive_rate: false,
+            probe_interval: Duration::ZERO,
+            handshake_paths: 1,
+            udp_copies: 1,
+            udp_copy_max: 512,
             keepalive: Duration::from_secs(15),
             udp: true,
             fec: true,
+            packet_fec: true,
             selective_ack: true,
             fec_min: 2,
         }
@@ -91,6 +109,11 @@ impl Config {
             || !(1_000_000..=1_000_000_000).contains(&self.max_rate)
             || !(Duration::from_secs(1)..=Duration::from_secs(60)).contains(&self.keepalive)
             || self.fec_min > 16
+            || (!self.probe_interval.is_zero()
+                && (!self.adaptive_rate || !(60..=86400).contains(&self.probe_interval.as_secs())))
+            || !(1..=2).contains(&self.handshake_paths)
+            || !(1..=4).contains(&self.udp_copies)
+            || !(1..=1024).contains(&self.udp_copy_max)
         {
             return Err(invalid(
                 "invalid Tsubasa MTU, resource, rate or FEC setting",

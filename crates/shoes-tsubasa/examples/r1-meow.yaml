@@ -1,0 +1,39 @@
+# Nearby Linux gateway. Keep the local hops on loopback.
+# Use a private copy of this file, a real certificate and three distinct secrets.
+allow-lan: false
+bind-address: 127.0.0.1
+mixed-port: 19082
+mode: rule
+ipv6: true
+listeners:
+  - name: AnyTLS
+    listen: 127.0.0.1
+    port: 19443
+    type: anytls
+    certificate: relay.pem
+    private-key: relay.key
+    users:
+      local: "replace-local-anytls-password"
+proxies:
+  - name: LongHop
+    type: tsubasa
+    server: 192.0.2.10
+    port: 2096
+    carrier: faketcp
+    password: "replace-long-hop-password"
+    prefix: tls
+    mtu: 1432
+    handshake-paths: 2
+    selective-ack: true
+    fec: true
+    fec-min: 8
+    packet-fec: true
+    adaptive-rate: true
+    # This example sender has a 45 Mbps upload shaper.
+    max-rate: 45000000
+    probe-interval: 600
+    udp: true
+    udp-copies: 4
+    udp-copy-max: 512
+rules:
+  - MATCH,LongHop

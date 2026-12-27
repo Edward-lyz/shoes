@@ -15,6 +15,7 @@ pub(crate) struct Link {
     high: u64,
     packets: u64,
     bytes: u64,
+    useful: Option<u64>,
     last_report: Instant,
     every: Duration,
     due: Option<Instant>,
@@ -39,6 +40,7 @@ impl Link {
             high: 0,
             packets: 0,
             bytes: 0,
+            useful: (!cfg.probe_interval.is_zero()).then_some(0),
             last_report: now,
             every: Duration::from_millis(10),
             due: None,
@@ -125,6 +127,14 @@ impl Link {
             && self.packets > 0
             && self.max_plain - p.len() >= 41
         {
+            // Link bytes include FEC and repeats. The optional counter
+            // measures newly reassembled bytes and distinct UDP messages.
+            if let Some(bytes) = self.useful
+                && self.max_plain - p.len() >= 51
+            {
+                p.extend_from_slice(&[0xf3, 8]);
+                p.put_u64(bytes);
+            }
             p.extend_from_slice(&[1, 37, 0]);
             p.put_u64(self.high);
             p.put_u64(self.packets);
@@ -146,6 +156,7 @@ impl Link {
     }
 
     fn fields(&mut self, mut fields: &[u8], mux: &mut Mux, now: Instant) -> io::Result<()> {
+        let mut useful = None;
         while !fields.is_empty() {
             let tag = fields[0];
             let n = usize::from(*fields.get(1).ok_or_else(|| invalid("short field"))?);
@@ -154,13 +165,18 @@ impl Link {
                 .ok_or_else(|| invalid("short field value"))?;
             fields = &fields[2 + n..];
             match tag {
+                0xf3 if n == 8 && self.useful.is_some() => {
+                    useful = Some(u64::from_be_bytes(v.try_into().unwrap()));
+                }
                 1 if n == 37 && v[0] == 0 => {
                     let pn = u64::from_be_bytes(v[1..9].try_into().unwrap());
                     let count = u64::from_be_bytes(v[9..17].try_into().unwrap());
                     self.budget.observe(
                         crate::pacing::Feedback {
                             number: pn,
+                            sampled_rtt: mux.tx.sampled_rtt.take(),
                             delivered: count,
+                            useful: useful.take(),
                             bytes: u64::from_be_bytes(v[17..25].try_into().unwrap()),
                             micros: u64::from_be_bytes(v[25..33].try_into().unwrap()),
                         },
@@ -222,6 +238,9 @@ impl Link {
             self.packets += 1;
             self.bytes += (p.len() + OVERHEAD) as u64;
         }
+        if self.useful.is_some() && matches!(kind, 60 | 61) {
+            return Ok(Vec::new());
+        }
         let body = if p[0] & 128 != 0 {
             if p.len() < 3 {
                 return Err(invalid("short Tsubasa field trailer"));
@@ -251,6 +270,9 @@ impl Link {
                     .get(7..7 + n)
                     .ok_or_else(|| invalid("truncated STREAM"))?;
                 mux.receive(token, packet, now)?;
+                if let Some(useful) = &mut self.useful {
+                    *useful = mux.useful_bytes;
+                }
             }
             4 if body.len() >= 6 => {
                 if now.saturating_duration_since(self.probe_epoch) >= Duration::from_secs(1) {

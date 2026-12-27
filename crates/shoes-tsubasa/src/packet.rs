@@ -10,6 +10,9 @@ pub(crate) const RESET: u8 = 4;
 pub(crate) const OPEN: u8 = 5;
 pub(crate) const PING: u8 = 6;
 pub(crate) const REPAIR: u8 = 7;
+// The R1 repair covers every byte of a source packet in one symbol.
+// The separate type prevents a v2 half-symbol from entering its decoder.
+pub(crate) const PACKET_REPAIR: u8 = 0xe2;
 pub(crate) const ACK_FREQ: u8 = 9;
 pub(crate) const DGRAM: u8 = 10;
 pub(crate) const MEMBER: u8 = 11;
@@ -163,7 +166,7 @@ pub(crate) enum Frame<'a> {
     AckFreq(u64, u64, u64),
     Datagram(u64, &'a [u8]),
     Member(usize, u64),
-    Repair(u64, u64, usize, u32, &'a [u8]),
+    Repair(u64, u64, usize, u32, &'a [u8], bool),
     Ping,
 }
 impl<'a> Frame<'a> {
@@ -199,7 +202,7 @@ impl<'a> Frame<'a> {
                 }
                 Self::Member(ix as usize, back)
             }
-            REPAIR => {
+            kind @ (REPAIR | PACKET_REPAIR) => {
                 let first = r.uv()?;
                 let span = r.uv()?;
                 let k = r.uv()?;
@@ -209,13 +212,14 @@ impl<'a> Frame<'a> {
                     || k > MAX_K as u64
                     || span >= 65536
                     || k > span + 1
+                    || (kind == PACKET_REPAIR && (k > crate::stripes::WIDE as u64 || span + 1 != k))
                     || first == 0
                     || first.checked_add(span).is_none()
                     || !(2..=1500).contains(&symbol.len())
                 {
                     return Err(invalid("invalid repair"));
                 }
-                Self::Repair(first, span, k as usize, seed, symbol)
+                Self::Repair(first, span, k as usize, seed, symbol, kind == PACKET_REPAIR)
             }
             _ => return Err(invalid("unknown Tsubasa stream frame")),
         })

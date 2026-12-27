@@ -9,7 +9,9 @@ The [HY2 listener](docs/src/content/docs/protocols/hysteria2.md) also supports
 Salamander and optional Quinn BBR. Both transports can share one configuration.
 
 The opt-in [native Tsubasa v2 stream listener](crates/shoes-tsubasa/README.md)
-supports UDP and Linux IPv4 FakeTCP, including selective repair with Meow.
+supports UDP and Linux IPv4 FakeTCP. Build with `--features tsubasa` for
+negotiated R1 packet repair and compatibility with v2 clients. The
+[R1 workflow](.github/workflows/r1.yml) builds native Linux ARM64 and x86_64 servers.
 
 Documentation: [shoes-rs.github.io](https://shoes-rs.github.io/) for installation,
 configuration, protocol reference, CLI usage, and complete examples. Available

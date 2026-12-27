@@ -226,10 +226,13 @@ mod tests {
     #[test]
     fn kem_roundtrip_lost_pieces() {
         let key = zeroize::Zeroizing::new([9; 32]);
-        let (c, mut init) = crate::session::Initiator::start(&key, true, true);
-        let (_, mut ss, answer) = Session::respond(&key, &mut init, true, false).unwrap();
+        let (c, mut init) = crate::session::Initiator::start(&key, true, true, true, true);
+        let (_, mut ss, answer) =
+            Session::respond(&key, &mut init, true, false, false, false).unwrap();
         let mut cs = c.finish(&key, &answer, true).unwrap();
         assert!(!cs.selective && !ss.selective);
+        assert!(!cs.survey && !ss.survey);
+        assert!(!cs.packet_fec && !ss.packet_fec);
         let mut a = ClientExchange::new();
         let mut b = ServerExchange::new();
         let mut response = vec![];

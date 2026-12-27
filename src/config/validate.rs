@@ -2114,6 +2114,12 @@ fn validate_server_proxy_scalars(
     match server_proxy_config {
         #[cfg(feature = "tsubasa")]
         ServerProxyConfig::Tsubasa(config) => {
+            if config.handshake_paths != 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Tsubasa handshake-paths is a client option",
+                ));
+            }
             if config.receive_interface.is_some() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,

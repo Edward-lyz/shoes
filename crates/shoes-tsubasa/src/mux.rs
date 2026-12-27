@@ -179,14 +179,14 @@ impl Flow {
         }
         Ok(increment)
     }
-    fn datagram(&mut self, b: &[u8]) {
+    fn datagram(&mut self, b: &[u8]) -> bool {
         if let Some(pipe) = &self.pipe {
             if !pipe.udp {
-                return;
+                return false;
             }
             let mut state = pipe.state.lock();
             if state.datagrams_in.len() >= DATAGRAM_QUEUE {
-                return;
+                return false;
             }
             state.datagrams_in.push_back(Bytes::copy_from_slice(b));
             let wake = state.reader.take();
@@ -196,7 +196,10 @@ impl Flow {
             }
         } else if self.pending_udp.len() < DATAGRAM_QUEUE {
             self.pending_udp.push_back(Bytes::copy_from_slice(b));
+        } else {
+            return false;
         }
+        true
     }
 }
 impl Drop for Flow {
@@ -219,6 +222,7 @@ pub(crate) struct Mux {
     retired: BTreeMap<u64, (u64, u64)>,
     floor: u64,
     conn_sent: u64,
+    pub useful_bytes: u64,
     conn_high: u64,
     conn_read: u64,
     conn_credit: u64,
@@ -247,6 +251,8 @@ impl Mux {
         if cfg.selective_ack {
             rx.enable_selective();
             tx.enable_selective();
+            rx.whole = cfg.packet_fec;
+            tx.whole = cfg.packet_fec;
         }
         Self {
             peer,
@@ -258,6 +264,7 @@ impl Mux {
             retired: BTreeMap::new(),
             floor: 0,
             conn_sent: 0,
+            useful_bytes: 0,
             conn_high: 0,
             conn_read: 0,
             conn_credit: cfg.conn_window as u64,
@@ -439,8 +446,11 @@ impl Mux {
                 } else {
                     let client = self.accept.is_none();
                     if let Some(s) = self.entry(id)? {
+                        let old = s.recv;
                         let inc = s.data(off, fin, b)?;
+                        let useful = s.recv - old;
                         let cancel = client && s.draining.is_some() && s.high != 0;
+                        self.useful_bytes = self.useful_bytes.saturating_add(useful);
                         self.conn_high += inc;
                         if self.conn_high > self.conn_credit.max(PEER_CONN) {
                             return Err(invalid("connection window exceeded"));
@@ -452,8 +462,10 @@ impl Mux {
                 }
             }
             Frame::Datagram(id, data) => {
-                if let Some(s) = self.entry(id)? {
-                    s.datagram(data);
+                if let Some(s) = self.entry(id)?
+                    && s.datagram(data)
+                {
+                    self.useful_bytes = self.useful_bytes.saturating_add(data.len() as u64);
                 }
             }
             Frame::Reset(id, code) => {
@@ -552,7 +564,9 @@ impl Mux {
         while !r.0.is_empty() {
             match Frame::parse(&mut r)? {
                 Frame::Member(ix, back) => {
-                    if back >= pn {
+                    if back >= pn
+                        || (self.rx.whole && (ix >= crate::stripes::WIDE || back != ix as u64))
+                    {
                         return Err(invalid("bad stripe back-pointer"));
                     }
                     if !rebuilt {
@@ -561,8 +575,8 @@ impl Mux {
                                 .member(pn - back, ix, Bytes::copy_from_slice(body), now)?;
                     }
                 }
-                Frame::Repair(first, span, k, seed, symbol) => {
-                    if rebuilt || first + span >= pn || !r.0.is_empty() {
+                Frame::Repair(first, span, k, seed, symbol, whole) => {
+                    if rebuilt || whole != self.rx.whole || first + span >= pn || !r.0.is_empty() {
                         return Err(invalid("bad repair position"));
                     }
                     recovered = self.rx.repair(first, span, k, seed, symbol, now)?;
@@ -624,12 +638,16 @@ impl Mux {
         }
     }
 
-    fn piece(&mut self, now: Instant) -> Option<(Bytes, Option<Instant>)> {
+    fn piece(&mut self, now: Instant) -> Option<(Bytes, Option<(Instant, u8)>)> {
         if let Some(b) = self.controls.pop_front() {
             return Some((b, None));
         }
         let start = self.cursor;
-        let max_data = self.max_packet.saturating_sub(60);
+        // Whole-packet coding carries the source header inside the repair.
+        // Reserve its header too, including long packet and offset varints.
+        let max_data = self
+            .max_packet
+            .saturating_sub(if self.tx.whole { 80 } else { 60 });
         for (&id, s) in self.streams.range_mut((start + 1)..) {
             let Some(pipe) = &s.pipe else { continue };
             if s.fin {
@@ -656,7 +674,12 @@ impl Mux {
                 uv(&mut b, id);
                 uv(&mut b, payload.len() as u64);
                 b.extend_from_slice(&payload);
-                (b, Some(at + crate::stream::DATAGRAM_AGE))
+                let count = if payload.len() <= self.cfg.udp_copy_max {
+                    self.cfg.udp_copies
+                } else {
+                    1
+                };
+                (b, Some((at + crate::stream::DATAGRAM_AGE, count)))
             } else {
                 let room = s
                     .peer_credit
@@ -697,8 +720,15 @@ impl Mux {
         if (!self.writable && self.controls.is_empty()) || self.tx.pressure() {
             return;
         }
-        let mut pieces = Vec::with_capacity(BLOCK);
-        for _ in 0..BLOCK {
+        // Drain only data that is already ready. A short request does not
+        // wait for a coding group to fill.
+        let width = if self.tx.wide {
+            crate::stripes::WIDE
+        } else {
+            BLOCK
+        };
+        let mut pieces = Vec::with_capacity(width);
+        for _ in 0..width {
             let Some((b, expires)) = self.piece(now) else {
                 self.writable = false;
                 break;
@@ -727,6 +757,7 @@ impl Mux {
         self.streams.is_empty()
             && self.controls.is_empty()
             && self.tx.out.is_empty()
+            && self.tx.copy_deadline().is_none()
             && self.tx.oldest().is_none()
             && self.rx.deadline().is_none()
     }
