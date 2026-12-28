@@ -24,6 +24,10 @@ pub(crate) const BLOCK: usize = 12;
 // Two ready v2 groups share one loss budget on long paths. Twenty-four
 // data packets still fit the 32-bit hole mask with room to spare.
 pub(crate) const WIDE: usize = BLOCK * 2;
+// Bound the amount of ready bulk data a send turn can take from one flow.
+pub(crate) const MAX_LANES: usize = 4;
+const MAX_WIDE_FLIGHT: usize = 2 * WIDE + 4;
+const RETRY_BATCH: usize = 32;
 
 #[derive(Default)]
 struct Group {
@@ -213,8 +217,19 @@ impl Receive {
         // A fresh report supersedes any pending repeat. Two extra chances
         // for a gap or retransmission, one for an otherwise quiet tail.
         self.repeats = self.repeats.max(if hole || late { 2 } else { 1 });
-        let due = if hole || late || self.count >= self.ack_every {
+        let due = if self.count >= self.ack_every {
             now
+        } else if hole || late {
+            // R1 may deliberately reorder a bulk flight. A single SACK
+            // covers all its lanes. Bound successive gap reports to half
+            // the existing ACK delay, keeping the first one immediate.
+            if self.whole
+                && let Some(last) = self.last_report
+            {
+                (last + self.delay.min(ACK_WAIT / 2)).max(now)
+            } else {
+                now
+            }
         } else {
             now + self.delay
         };
@@ -435,6 +450,8 @@ struct Sent {
     // Last newly numbered symbol in flight. Replaying originals does not
     // advance their numbers, so an old TALLY cannot trigger a second replay.
     flight: Option<u64>,
+    // Highest original in the same send batch, even if lanes are permuted.
+    final_source: u64,
     held: (usize, usize),
     // Private selective mode only. Native stripes contain at most WIDE sources.
     missing: u32,
@@ -476,6 +493,16 @@ pub(crate) struct Transmit {
     fec: bool,
     min_repairs: usize,
     pub(crate) loss: f64,
+    // Only a settled run of missing originals can arm the bulk scheduler.
+    // The deadline expires without a task or an extra control packet.
+    pub(crate) burst_until: Option<Instant>,
+    pub(crate) interleaved_groups: u64,
+    // Only one bulk batch is staged at a time. Track the packet number
+    // at the end of its original data, before any parity.
+    pub(crate) pending_batch: Option<(u64, u64)>,
+    // pn includes staged packets. Only an actually emitted number can
+    // have generated an earlier receipt.
+    emitted: u64,
     pub out: VecDeque<(Bytes, Option<Datagram>)>,
     // Due times are increasing within each FIFO. Selective repairs can
     // cover older numbers. Bytes clones share the original payload.
@@ -504,6 +531,10 @@ impl Transmit {
             fec,
             min_repairs,
             loss: 0.,
+            burst_until: None,
+            interleaved_groups: 0,
+            pending_batch: None,
+            emitted: 0,
             out: VecDeque::new(),
             copies: Default::default(),
             copy_flight: VecDeque::new(),
@@ -516,14 +547,15 @@ impl Transmit {
     pub fn enable_selective(&mut self) {
         self.selective = true;
     }
-    pub fn pressure(&self) -> bool {
-        self.bytes >= self.window
-            || self.sent.len() >= MAX_SETS / 2
+    pub fn pressure(&self, extra: usize) -> bool {
+        // Account for every additional stripe before dequeuing application
+        // data. Each full R1 stripe can emit up to k + (k + 4) packets.
+        self.bytes + extra * WIDE * 1500 >= self.window
+            || self.sent.len() + extra >= MAX_SETS / 2
             || (self.selective
-                && self
-                    .sent
-                    .first_key_value()
-                    .is_some_and(|(&n, _)| self.pn - n >= crate::sack::FLIGHT))
+                && self.sent.first_key_value().is_some_and(|(&n, _)| {
+                    self.pn - n + (extra * MAX_WIDE_FLIGHT) as u64 >= crate::sack::FLIGHT
+                }))
     }
     pub fn loss(&mut self, fraction: f64) {
         self.loss = 0.8 * self.loss + 0.2 * fraction.clamp(0., 0.4);
@@ -571,7 +603,25 @@ impl Transmit {
         }
         self.out.push_back((out.freeze(), meta));
     }
-    pub fn sent_datagram(&mut self, mut meta: Datagram, packet: &Bytes, now: Instant) {
+    pub fn sent_packet(&mut self, meta: Option<Datagram>, packet: &Bytes, now: Instant) {
+        // Measuring from enqueue would teach the rate controller that
+        // 20-44 ms spent pacing our own batch is a bottleneck queue.
+        if self.whole
+            && let Ok(pn) = packet::Reader(packet).uv()
+        {
+            self.emitted = self.emitted.max(pn);
+            if let Some((start, end)) = self.pending_batch
+                && pn == end
+            {
+                for (_, group) in self.sent.range_mut(start..=end) {
+                    if group.attempts == 0 {
+                        group.at = now;
+                    }
+                }
+                self.pending_batch = None;
+            }
+        }
+        let Some(mut meta) = meta else { return };
         let extra = meta.extra as usize;
         meta.extra = 0;
         for (queue, ms) in self.copies.iter_mut().zip(COPY_DELAYS_MS).take(extra) {
@@ -609,7 +659,9 @@ impl Transmit {
             return false;
         };
         let (_, meta, packet) = queue.pop_front().expect("nonempty copy queue");
-        self.out.push_back((packet, Some(meta)));
+        // The endpoint admits only one due copy per fresh send turn,
+        // never in front of an already queued expiring datagram.
+        self.out.push_front((packet, Some(meta)));
         true
     }
     fn append_parity(&mut self, first: u64, count: usize) {
@@ -652,6 +704,42 @@ impl Transmit {
         if payloads.is_empty() {
             return;
         }
+        if self.whole && self.wide && payloads.len() > WIDE {
+            let lanes = payloads.len() / WIDE;
+            let start = self.pn + 1;
+            let empty = self.out.is_empty();
+            // Keep every R1 group self-contained. Interleave only the emission
+            // order, so even a pre-upgrade R1 decoder understands the frame.
+            for group in payloads.chunks(WIDE) {
+                self.stripe(group, now);
+            }
+            if empty && payloads.len().is_multiple_of(WIDE) && lanes <= MAX_LANES {
+                let span = self.out.len() / lanes;
+                self.interleaved_groups += lanes as u64;
+                // Transpose lane-major to round-major in place. A compact
+                // visited map avoids allocating a second queue per batch.
+                let mut seen = [false; MAX_LANES * MAX_WIDE_FLIGHT];
+                for origin in 0..self.out.len() {
+                    let mut pos = origin;
+                    while !seen[pos] {
+                        seen[pos] = true;
+                        pos = pos % span * lanes + pos / span;
+                        if pos != origin {
+                            self.out.swap(origin, pos);
+                        }
+                    }
+                }
+                // A later lane's first packet can arrive before the earlier
+                // lane's last repair. Never treat that jump as a lost batch.
+                let end = self.pn - span as u64 + WIDE as u64;
+                self.pending_batch = Some((start, end));
+                for (_, g) in self.sent.range_mut(start..) {
+                    g.flight = Some(self.pn);
+                    g.final_source = end;
+                }
+            }
+            return;
+        }
         let first = self.pn + 1;
         let k = payloads.len();
         let rto = self.rto();
@@ -664,6 +752,7 @@ impl Transmit {
                 due: now + rto,
                 attempts: 0,
                 flight: Some(first + k as u64 - 1),
+                final_source: first + k as u64 - 1,
                 held: (0, 0),
                 missing: if self.selective {
                     const _: () = assert!(WIDE < 32);
@@ -697,6 +786,34 @@ impl Transmit {
                         .push_back((self.sent[&first].data[0].clone(), None));
                     self.repairs += 1;
                 }
+            } else if self.whole && self.wide {
+                // With k equal sources, r repairs suffice for the packet count
+                // iff the kth delivery arrives within k + r sends. Sum the
+                // negative-binomial mass by recurrence, once per ready group.
+                // This is a target for independent erasures, not a guarantee
+                // about code rank or correlated loss. Respect both old caps.
+                let p = self.loss;
+                let limit = if p >= 0.23 && k >= 6 {
+                    k + 4
+                } else {
+                    (k + 2).div_ceil(2)
+                };
+                let mut term = (1.0 - p).powi(k as i32);
+                let mut delivered = term;
+                let mut count = 0;
+                while delivered < 0.99 && count < limit {
+                    term *= p * (k + count) as f64 / (count + 1) as f64;
+                    delivered += term;
+                    count += 1;
+                }
+                // A four-packet burst shared between two groups can cost
+                // two symbols in each. Keep the reserve in the same pacer
+                // budget, and never charge it to short tails.
+                if k == WIDE && self.burst_until.is_some_and(|end| now < end) {
+                    count += 2;
+                }
+                let count = count.max(self.min_repairs.div_ceil(2)).min(limit);
+                self.append_parity(first, count);
             } else if self.wide {
                 // At 235–260 ms per round trip a failed stripe is expensive.
                 // Start near the measured 9% loss, then let delivery reports
@@ -716,7 +833,7 @@ impl Transmit {
                     k + 2
                 };
                 let half = self.min_repairs.max(packets * 2).min(limit);
-                self.append_parity(first, if self.whole { half.div_ceil(2) } else { half });
+                self.append_parity(first, half);
             } else {
                 // Include one standard deviation above the mean number of
                 // lost sources, plus the expected loss of the repairs. Two
@@ -766,10 +883,26 @@ impl Transmit {
                 }
                 if g.missing == 0 {
                     self.bytes -= g.bytes;
-                    if g.attempts == 0 {
+                    if g.attempts == 0
+                        && self
+                            .pending_batch
+                            .is_none_or(|(_, end)| end != g.final_source)
+                    {
                         sample = Some(now.saturating_duration_since(g.at));
                     }
                     return false;
+                }
+                if self.whole
+                    && g.attempts == 0
+                    && g.flight
+                        .is_some_and(|n| self.previous.2 <= n && n < t.settled)
+                {
+                    // Four adjacent holes are unusual at 9% independent loss.
+                    // Only arm after all the scheduled repairs have had a turn.
+                    let pairs = g.missing & (g.missing >> 1);
+                    if pairs & (pairs >> 2) != 0 {
+                        self.burst_until = Some(now + (self.rtt * 4).min(Duration::from_secs(2)));
+                    }
                 }
                 // A repeated quiet-tail ACK can settle the last data packet
                 // even when the last repair itself was lost. Preserve the
@@ -779,7 +912,7 @@ impl Transmit {
                         || (self.wide
                             && g.attempts == 0
                             && t.settled == t.largest + 1
-                            && first + g.data.len() as u64 <= t.settled)
+                            && g.final_source < t.settled)
                 }) {
                     g.due = g.due.min(now + slack);
                 }
@@ -866,11 +999,24 @@ impl Transmit {
         }
         Ok(())
     }
-    pub fn deadline(&self) -> Option<Instant> {
-        self.next_retry
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+        if self.out.len() < RETRY_BATCH {
+            return self.next_retry;
+        }
+        // Large batches must not hide a blocked head behind bulk payloads.
+        // Do not admit another batch of retries into a full send queue.
+        if self.whole
+            && let Some(until) = self.burst_until
+            && now < until
+            && let Some((_, g)) = self.sent.first_key_value()
+            && g.due <= until
+        {
+            return Some(g.due);
+        }
+        None
     }
     pub fn retry(&mut self, now: Instant) -> io::Result<()> {
-        if self.next_retry.is_none_or(|t| t > now) {
+        if self.deadline(now).is_none_or(|t| t > now) {
             return Ok(());
         }
         // Release the event loop between large retry batches. A peer that
@@ -880,10 +1026,11 @@ impl Transmit {
             .iter()
             .filter(|(_, g)| g.due <= now)
             .map(|(&s, _)| s)
-            .take(4)
+            .take(if self.out.len() >= RETRY_BATCH { 1 } else { 4 })
             .collect();
         let rto = self.rto();
         let oldest = self.sent.first_key_value().map(|(&pn, _)| pn);
+        let quiet = self.sent.len() == 1;
         for first in due {
             let Some(g) = self.sent.get_mut(&first) else {
                 continue;
@@ -896,11 +1043,35 @@ impl Transmit {
             }
             if self.selective {
                 g.attempts += 1;
+                // Protect only the head on long paths. Cap early help at
+                // two attempts so silence still enters normal RTO backoff.
+                let rescue = self.whole
+                    && oldest == Some(first)
+                    && self.rtt >= Duration::from_millis(80)
+                    && g.attempts <= 2
+                    && (quiet || g.attempts == 2 || self.burst_until.is_some_and(|end| now < end));
                 // A replay reuses the original inner number. Only a SACK
                 // that has settled a NEW number sent after this replay can
                 // shorten the timer. Duplicates of the previous report,
                 // including a quiet-tail report, cannot keep firing it.
-                g.flight = self.wide.then_some(self.pn + 1);
+                let queued = self.out.len();
+                let promote = self.whole
+                    && oldest == Some(first)
+                    && queued != 0
+                    && self.out.iter().all(|(_, d)| d.is_none());
+                // With ready bulk, the first never-emitted number behind
+                // the replay already solicits fresh feedback. Advancing a
+                // new high-numbered ping past it could make the SACK call
+                // a whole unsent batch lost. Reuse that existing witness.
+                let witness = if promote {
+                    self.out
+                        .iter()
+                        .filter_map(|(p, _)| packet::Reader(p).uv().ok())
+                        .find(|&n| n > self.emitted)
+                } else {
+                    None
+                };
+                g.flight = self.wide.then_some(witness.unwrap_or(self.pn + 1));
                 // Reuse inner packet numbers only. Every emission still gets
                 // a fresh authenticated outer packet. Wait at least an RTT
                 // for the receipt and back off on sustained silence.
@@ -911,6 +1082,10 @@ impl Transmit {
                         * (1u32 << shift))
                         .min(Duration::from_secs(4));
                 let mut bits = g.missing;
+                // An isolated final hole cannot count on more application
+                // packets to outlast a loss burst. Reuse the three existing
+                // copy deadlines only for one or two missing originals.
+                let tail = rescue && quiet && g.missing.count_ones() <= 2;
                 while bits != 0 {
                     let i = bits.trailing_zeros() as usize;
                     self.out.push_back((g.data[i].clone(), None));
@@ -921,9 +1096,14 @@ impl Transmit {
                     // Never evict queued UDP or bypass the normal pacer.
                     if self.wide
                         && self.rtt >= Duration::from_millis(80)
-                        && (g.attempts > 1 || self.loss >= 0.16)
+                        && (g.attempts > 1
+                            || self.loss >= 0.16
+                            || tail
+                            || (rescue && g.data.len() == 1))
                     {
-                        let count = if g.attempts > 1 && self.loss >= 0.23 {
+                        let count = if tail {
+                            COPY_DELAYS_MS.len()
+                        } else if g.attempts > 1 && self.loss >= 0.23 {
                             2
                         } else {
                             1
@@ -945,12 +1125,18 @@ impl Transmit {
                     }
                     bits &= bits - 1;
                 }
-                // A quiet stream may have no later packet to elicit a
-                // fresh selective ACK. Only the oldest, repeatedly missed
-                // group gets a new numbered repair. Two packets' worth of
-                // equations covers a lost replay with a spare. Stay inside
-                // the selective receipt map even when a large flight stalls.
-                if self.wide
+                // A replay retains its inner number. A fresh repair or ping
+                // elicits new feedback if the last original was lost again.
+                // Never exceed the selective receipt map.
+                if witness.is_none() && rescue && self.pn - first + 2 < crate::sack::FLIGHT {
+                    if g.data.len() == 1 {
+                        self.disposable(&[packet::PING], None);
+                    } else {
+                        let equations = if g.attempts == 1 { 1 } else { 2 };
+                        self.append_parity(first, equations);
+                    }
+                } else if witness.is_none()
+                    && self.wide
                     && oldest == Some(first)
                     && g.attempts >= 2
                     && self.loss >= 0.16
@@ -958,6 +1144,11 @@ impl Transmit {
                     && self.pn - first + 4 < crate::sack::FLIGHT
                 {
                     self.append_parity(first, if self.whole { 2 } else { 4 });
+                }
+                // Move the complete recovery turn, including its feedback
+                // marker, ahead of bulk data. Never displace expiring UDP.
+                if promote {
+                    self.out.rotate_right(self.out.len() - queued);
                 }
                 continue;
             }
@@ -1170,7 +1361,7 @@ mod tests {
             tx.stripe(&[Bytes::from_static(b"x")], now);
         }
         tx.out.clear();
-        let initial = tx.deadline();
+        let initial = tx.deadline(now);
         let end = tx.pn;
         tx.ack(
             &Reports {
@@ -1183,7 +1374,7 @@ mod tests {
             now,
         )
         .unwrap();
-        assert_eq!(tx.deadline(), initial);
+        assert_eq!(tx.deadline(now), initial);
         assert_eq!(tx.sent.len(), 1);
         let (ping, _) = tx.out.pop_front().unwrap();
         let mut r = packet::Reader(&ping);
@@ -1210,7 +1401,7 @@ mod tests {
             now,
         )
         .unwrap();
-        tx.retry(tx.deadline().unwrap()).unwrap();
+        tx.retry(tx.deadline(now).unwrap()).unwrap();
         assert_eq!(tx.out.len(), 1);
         assert_eq!(tx.out[0], missing);
         assert_eq!(tx.retries, 1);
@@ -1233,7 +1424,7 @@ mod tests {
             now,
         )
         .unwrap();
-        tx.retry(tx.deadline().unwrap()).unwrap();
+        tx.retry(tx.deadline(now).unwrap()).unwrap();
         // Four missing packets require eight independent halves, one held.
         assert!(tx.out.len() >= 7);
         assert!(tx.out.len() < BLOCK);

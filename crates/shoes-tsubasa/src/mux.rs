@@ -3,7 +3,7 @@ use crate::{
     Config, Incoming, invalid,
     packet::{self, Frame, Reader, Reports, uv},
     stream::{DATAGRAM_QUEUE, Pipe, Stream},
-    stripes::{BLOCK, Receive, Transmit},
+    stripes::{BLOCK, MAX_LANES, Receive, Transmit},
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use std::{
@@ -716,17 +716,57 @@ impl Mux {
         }
         None
     }
-    pub fn build(&mut self, now: Instant) {
-        if (!self.writable && self.controls.is_empty()) || self.tx.pressure() {
+    pub fn build(&mut self, now: Instant, bytes_per_sec: usize) {
+        if (!self.writable && self.controls.is_empty()) || self.tx.pressure(0) {
             return;
         }
         // Drain only data that is already ready. A short request does not
         // wait for a coding group to fill.
-        let width = if self.tx.wide {
+        let mut width = if self.tx.wide {
             crate::stripes::WIDE
         } else {
             BLOCK
         };
+        // Never wait for a stripe. Only a single, already backlogged byte
+        // stream can borrow extra slots. Reserve the shortest 6 ms
+        // reorder grace within the 50 ms datagram lifetime for new work.
+        if self.tx.whole
+            && self.tx.wide
+            && self.tx.rtt() >= Duration::from_millis(80)
+            && self.tx.burst_until.is_some_and(|until| now < until)
+            && self.controls.is_empty()
+            && self.streams.len() == 1
+            && self.tx.out.is_empty()
+            && self.tx.copy_deadline().is_none()
+            && let Some(flow) = self.streams.values().next()
+            && let Some(pipe) = &flow.pipe
+            && !pipe.udp
+            && !flow.fin
+        {
+            let ready = (flow
+                .peer_credit
+                .saturating_sub(flow.send)
+                .min(self.peer_limit.saturating_sub(self.conn_sent))
+                as usize)
+                .min(pipe.state.lock().output.len());
+            // Seven repairs cover the 99% count target through 10%
+            // loss, plus two spares for a burst across two lanes.
+            let limit = if self.tx.loss <= 0.10 {
+                9
+            } else if self.tx.loss < 0.23 {
+                13
+            } else {
+                width + 4
+            };
+            let by_time = bytes_per_sec / 1000 * 44 / self.cfg.mtu / (width + limit);
+            let mut lanes = by_time
+                .min(MAX_LANES)
+                .min(ready / (width * self.max_packet));
+            while lanes > 1 && self.tx.pressure(lanes - 1) {
+                lanes -= 1;
+            }
+            width *= lanes.max(1);
+        }
         let mut pieces = Vec::with_capacity(width);
         for _ in 0..width {
             let Some((b, expires)) = self.piece(now) else {

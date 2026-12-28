@@ -100,6 +100,12 @@ The sender starts at up to 60 Mbit/s and preserves an 18 Mbit/s floor, always re
 
 ## Tsubasa R1
 
+This checkout includes the [R1.1 recovery scheduler](https://github.com/Edward-lyz/tsubasa-r1/blob/7517776dee3a163dad8f852b1ea24c3af2e070d1/docs/protocol.md#experimental-r11-scheduling).
+It uses the same R1 handshake and frame types. Under sustained burst loss a
+backlogged stream can interleave ready groups within the pacing budget.
+Older R1 receivers can send more feedback when original packets arrive out
+of order. See the [paired measurements and mixed-version results](https://github.com/Edward-lyz/tsubasa-r1/blob/7517776dee3a163dad8f852b1ea24c3af2e070d1/docs/r11-results.md).
+
 Keep the existing `type: tsubasa` configuration. Both endpoints use the original authentication, key exchange, flow control and carrier. A client with FEC and selective receipts enabled can send optional field `0xf4` containing the eight bytes `shoes-r1` in the authenticated v2 handshake. A compatible server echoes it only if both sides support selective receipts. The first confirmed session logs `packet_fec` and `wide`. There is no extra round trip.
 
 | Sender and receiver | Repair format |

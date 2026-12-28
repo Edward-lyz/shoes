@@ -103,7 +103,7 @@ fn redundant_packets_survive_a_burst_without_duplicate_delivery() {
     let frame = [DGRAM, 1, 1, b'a'];
     tx.disposable(&frame, Some((expires, 4)));
     let (original, meta) = tx.out.pop_front().unwrap();
-    tx.sent_datagram(meta.unwrap(), &original, now);
+    tx.sent_packet(Some(meta.unwrap()), &original, now);
     tx.disposable(&[DGRAM, 1, 1, b'b'], Some((expires, 1)));
     let (later, _) = tx.out.pop_front().unwrap();
     let mut read = |data: &[u8]| {
@@ -118,7 +118,7 @@ fn redundant_packets_survive_a_burst_without_duplicate_delivery() {
         let t = now + Duration::from_millis(ms);
         assert!(tx.ready_copy(t));
         let (copy, meta) = tx.out.pop_front().unwrap();
-        tx.sent_datagram(meta.unwrap(), &copy, t);
+        tx.sent_packet(Some(meta.unwrap()), &copy, t);
         assert_eq!(copy, original);
         // Drop the first three transmissions and accept only the last.
         if ms == 20 {
@@ -134,7 +134,7 @@ fn redundant_packets_survive_a_burst_without_duplicate_delivery() {
     assert!(tx.copy_deadline().is_none());
     tx.disposable(&frame, Some((expires, 4)));
     let (packet, d) = tx.out.pop_front().unwrap();
-    tx.sent_datagram(d.unwrap(), &packet, now);
+    tx.sent_packet(Some(d.unwrap()), &packet, now);
     assert!(!tx.ready_copy(expires));
     assert!(tx.copy_deadline().is_none());
 }

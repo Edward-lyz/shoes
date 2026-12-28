@@ -69,7 +69,8 @@ jobs:
 
   build:
     name: Build Image (${{ matrix.arch }})
-    if: github.event_name == 'push' || github.event_name == 'release'
+    # Forks ship the R1 builds as CI artifacts. Publish a container only on release.
+    if: (github.event_name == 'push' && !github.event.repository.fork) || github.event_name == 'release'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:

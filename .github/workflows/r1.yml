@@ -2,7 +2,7 @@ name: Shoes R1 Linux
 
 on:
   push:
-    branches: [adaptive-tcp]
+    branches: [master, adaptive-tcp]
   workflow_dispatch:
 
 permissions:

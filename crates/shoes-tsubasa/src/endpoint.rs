@@ -578,10 +578,12 @@ async fn run(
                     recovered = mux.recovered() - last_repair.1,
                     repairs_queued = mux.tx.repairs - last_repair.2,
                     retries_queued = mux.tx.retries - last_repair.3,
+                    interleaved_groups = mux.tx.interleaved_groups,
                     rtt_ms = mux.tx.rtt().as_millis() as u64,
                     "Tsubasa repair interval"
                 );
                 last_repair = (now, mux.recovered(), mux.tx.repairs, mux.tx.retries);
+                mux.tx.interleaved_groups = 0;
             }
             if (requests.is_some() || drain_until.is_some())
                 && let Some(sent) = mux.tx.oldest()
@@ -625,9 +627,7 @@ async fn run(
                 path.send_frame(&mut session, f, &mut wire).await?;
                 last_send = now;
             }
-            if mux.tx.out.len() < 32 {
-                mux.tx.retry(now)?;
-            }
+            mux.tx.retry(now)?;
             let rate = link.budget.bytes_per_sec();
             let burst = (rate / 500).clamp(cfg.mtu * 2, cfg.mtu * 128);
             credit = credit.min(burst);
@@ -652,7 +652,7 @@ async fn run(
                     // Prefer a fresh packet at least every other turn. Each
                     // redundant send pays the normal wire rate and burst cost.
                     if !copy_turn || !mux.tx.ready_copy(now) {
-                        mux.build(now);
+                        mux.build(now, rate);
                         if mux.tx.out.is_empty() {
                             mux.tx.ready_copy(now);
                         }
@@ -660,6 +660,16 @@ async fn run(
                     } else {
                         copy_turn = false;
                     }
+                } else if copy_turn
+                    && mux.tx.whole
+                    && mux.tx.copy_deadline().is_some_and(|t| t <= now)
+                    && mux.tx.out.iter().all(|(_, d)| d.is_none())
+                    && mux.tx.ready_copy(now)
+                {
+                    // A datagram can follow reliable data in the same
+                    // batch. Do not jump any queued deadline. Only scan
+                    // the batch when a copy is actually due.
+                    copy_turn = false;
                 }
                 let Some((data, expires)) = mux.tx.out.front() else {
                     break;
@@ -689,8 +699,11 @@ async fn run(
                 if let Some(check) = &mut survey {
                     check.active(now, &mut link.budget);
                 }
-                if let Some(d) = meta {
-                    mux.tx.sent_datagram(d, &packet, Instant::now());
+                if meta.is_none() {
+                    copy_turn = true;
+                }
+                if meta.is_some() || mux.tx.whole {
+                    mux.tx.sent_packet(meta, &packet, Instant::now());
                 }
                 last_send = now;
                 credit -= charge;
@@ -722,8 +735,9 @@ async fn run(
                 last_send = now;
             }
             deadline = deadline.min(last_send + cfg.keepalive);
-            if mux.tx.out.is_empty()
-                && let Some(t) = mux.tx.copy_deadline()
+            if let Some(t) = mux.tx.copy_deadline()
+                && (mux.tx.out.is_empty()
+                    || (copy_turn && mux.tx.whole && mux.tx.out.iter().all(|(_, d)| d.is_none())))
             {
                 deadline = deadline.min(t);
             }
@@ -733,9 +747,7 @@ async fn run(
             if let Some(d) = link.deadline() {
                 deadline = deadline.min(d);
             }
-            if mux.tx.out.len() < 32
-                && let Some(d) = mux.tx.deadline()
-            {
+            if let Some(d) = mux.tx.deadline(now) {
                 deadline = deadline.min(d);
             }
         }
