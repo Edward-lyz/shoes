@@ -16,8 +16,8 @@ quic_settings:
   cert: cert.pem
   key: key.pem
   alpn_protocols: [h3]
-  bbr: true # 可选，默认使用 CUBIC
-  obfs: {type: salamander, password: your-obfs-password} # 可选
+  bbr: true # Optional. The default is CUBIC.
+  obfs: {type: salamander, password: your-obfs-password} # Optional
 protocol:
   type: hysteria2
   password: string

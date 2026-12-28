@@ -44,9 +44,12 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    # Keep -D warnings reproducible with the same compiler as the release
+    # and the R1 server builds. A moving stable channel adds new lints.
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
       with:
+        toolchain: 1.100.1
         components: clippy
 
     - name: Cache cargo registry
